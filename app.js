@@ -1,0 +1,1771 @@
+/* Rumble Rank — runs entirely in the browser.
+ *
+ * Catalog HTML (/browse/live) has no CORS, so ranking only works when this
+ * script can read rumble.com: an unpacked extension, or a bookmarklet
+ * injected on a Rumble tab. embedJS + watching-now *do* allow CORS.
+ */
+(function (global) {
+  "use strict";
+
+  const SCRIPT_URL =
+    typeof document !== "undefined" &&
+    document.currentScript &&
+    document.currentScript.src
+      ? document.currentScript.src
+      : "";
+
+  const BASE = "https://rumble.com";
+  const WATCHING_NOW = "https://wn0.rumble.com/service.php?name=video.watching-now";
+  const EMBED_JS = "https://rumble.com/embedJS/u3/";
+  const CATALOG_TTL_MS = 90_000;
+  const LOCAL_API = "http://127.0.0.1:8765";
+  const NEIGHBOR_WINDOW = 6;
+  const MAX_PAGES = 80;
+
+  const PAGE_SLUG_RE =
+    /^(?:https?:\/\/(?:www\.)?rumble\.com\/)?(v(?!ideos)[0-9a-z]+)(?:-[^/?#]*)?(?:\.html)?(?:[?#].*)?$/i;
+  const EMBED_RE =
+    /https?:\/\/(?:www\.)?rumble\.com\/embed\/(?:[0-9a-z]+\.)?(v?[0-9a-z]+)/i;
+
+  let catalogCache = null;
+  let catalogAt = 0;
+  const categoryCache = Object.create(null);
+  let picksCache = null;
+  let picksAt = 0;
+
+  function onRumble() {
+    return (
+      typeof location !== "undefined" &&
+      /(^|\.)rumble\.com$/i.test(location.hostname)
+    );
+  }
+
+  function asExtension() {
+    return (
+      typeof location !== "undefined" &&
+      /^(chrome|moz|safari)-extension:$/.test(location.protocol)
+    );
+  }
+
+  function asLocalApp() {
+    return (
+      typeof location !== "undefined" &&
+      (location.hostname === "127.0.0.1" || location.hostname === "localhost")
+    );
+  }
+
+  function canReadCatalog() {
+    return onRumble() || asExtension() || asLocalApp();
+  }
+
+  function localApiBase() {
+    return asLocalApp() ? "" : LOCAL_API;
+  }
+
+  function proxiedUrl(url) {
+    if (!asLocalApp()) return url;
+    try {
+      const host = new URL(url, BASE).hostname;
+      if (!/(^|\.)rumble\.com$/i.test(host)) return url;
+    } catch {
+      return url;
+    }
+    return `/proxy?url=${encodeURIComponent(url)}`;
+  }
+
+  function unescapeHtml(text) {
+    return String(text)
+      .replace(/&#34;/g, '"')
+      .replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&nbsp;/g, " ");
+  }
+
+  function stripTags(text) {
+    return unescapeHtml(String(text).replace(/<[^>]+>/g, "")).trim();
+  }
+
+  function absoluteUrl(path) {
+    if (!path) return "";
+    path = String(path).trim().replace(/^['"]|['"]$/g, "");
+    if (path.startsWith("//")) return "https:" + path;
+    if (path.startsWith("/")) return BASE + path.split("?")[0];
+    return path.split("?")[0];
+  }
+
+  function parseHumanNumber(text) {
+    if (text == null) return null;
+    const raw = unescapeHtml(String(text))
+      .trim()
+      .replace(/,/g, "")
+      .replace(/\u00a0/g, "")
+      .replace(/\s/g, "");
+    if (!raw) return null;
+    const m = raw.match(/^([+-]?(?:\d+\.?\d*|\.\d+))([kmb])?$/i);
+    if (!m) {
+      const digits = raw.replace(/[^\d.]/g, "");
+      return digits ? Math.round(Number(digits)) : null;
+    }
+    const scale = { "": 1, k: 1e3, m: 1e6, b: 1e9 }[(m[2] || "").toLowerCase()];
+    return Math.round(parseFloat(m[1]) * scale);
+  }
+
+  function slugFromUrl(url) {
+    const text = String(url || "").trim();
+    let m = text.match(PAGE_SLUG_RE);
+    if (!m && text.includes("/")) m = text.split("/").pop().match(PAGE_SLUG_RE);
+    return m ? m[1].toLowerCase() : null;
+  }
+
+  async function fetchText(url) {
+    const res = await fetch(proxiedUrl(url), { credentials: "omit" });
+    if (res.status === 404) return { status: 404, url: res.url, text: "" };
+    if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+    const finalUrl = res.headers.get("X-Final-Url") || res.url || url;
+    return { status: res.status, url: finalUrl, text: await res.text() };
+  }
+
+  async function fetchJson(url) {
+    const res = await fetch(proxiedUrl(url), { credentials: "omit" });
+    if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+    return res.json();
+  }
+
+  async function watchingNow(videoId) {
+    const payload = await fetchJson(`${WATCHING_NOW}&video_id=${Number(videoId)}`);
+    const data = payload && payload.data;
+    if (!data) {
+      const msg =
+        (payload && payload.errors && payload.errors[0] && payload.errors[0].message) ||
+        "empty watching-now response";
+      throw new Error(`watching-now failed: ${msg}`);
+    }
+    const status = data.livestream_status;
+    return {
+      video_id: Number(data.video_id || videoId),
+      num_watching_now: Number(data.num_watching_now || data.viewer_count || 0),
+      livestream_status: status,
+      is_live: status === 2,
+      status_label: { 0: "ended", 1: "waiting", 2: "live" }[status] || "unknown",
+      streamed_on_ts: data.ls_streamed_on_ts || null,
+    };
+  }
+
+  async function embedInfo(embedId) {
+    const q = new URLSearchParams({ request: "video", ver: "2", v: embedId });
+    return fetchJson(`${EMBED_JS}?${q}`);
+  }
+
+  function parseLiveCards(html) {
+    const starts = [];
+    const re = /class="videostream thumbnail__grid-{1,2}item"/g;
+    let m;
+    while ((m = re.exec(html))) starts.push(m.index);
+    const cards = [];
+    for (let i = 0; i < starts.length; i++) {
+      const block = html.slice(starts[i], starts[i + 1] || html.length);
+      if (!/videostream__status--live/.test(block)) continue;
+      const vid = block.match(/data-video-id="(\d+)"/);
+      const href = block.match(
+        /class="(?:videostream__link|title__link)[^"]*"[^>]*href="([^"]+)"/i
+      );
+      if (!vid || !href) continue;
+      const title = block.match(/class="thumbnail__title[^"]*"[^>]*title="([^"]*)"/i);
+      const watching = block.match(/class="videostream__number">\s*([^<]+)/i);
+      const channelHref = block.match(/class="channel__link[^"]*"[^>]*href="([^"]+)"/i);
+      const channelTitle = block.match(/class="channel__name[^"]*"[^>]*title="([^"]*)"/i);
+      const thumb = block.match(/class="thumbnail__image[^"]*"[^>]*src="([^"]+)"/i);
+      const views = block.match(/data-views="(\d+)"/);
+      const slug = slugFromUrl(href[1]) || "";
+      cards.push({
+        video_id: Number(vid[1]),
+        slug,
+        url: absoluteUrl(href[1]),
+        title: title ? unescapeHtml(title[1]) : slug,
+        watching_now: watching ? parseHumanNumber(watching[1]) || 0 : 0,
+        channel_name: channelTitle ? unescapeHtml(channelTitle[1]) : "",
+        channel_url: channelHref ? absoluteUrl(channelHref[1]) : "",
+        thumbnail: thumb ? thumb[1] : "",
+        lifetime_views: views ? Number(views[1]) : null,
+        verified: /<title>Verified<\/title>/i.test(block),
+      });
+    }
+    return cards;
+  }
+
+  function parseStreamPage(html, url) {
+    let pageUrl = url.split("?")[0];
+    let slug = slugFromUrl(pageUrl) || "";
+    const canonical = html.match(/<link\s+rel=["']canonical["']\s+href=["']([^"']+)/i);
+    if (canonical) {
+      pageUrl = canonical[1];
+      slug = slugFromUrl(pageUrl) || slug;
+    }
+    const videoId = html.match(/video_id:\s*(\d+)/);
+    const embed = html.match(/rumble\.com\/embed\/(?:[0-9a-z]+\.)?([0-9a-z]+)/i);
+    const title =
+      html.match(/<h1 class="h1">\s*([\s\S]*?)\s*<\/h1>/i) ||
+      html.match(/<meta\s+property=["']og:title["']\s+content=["']([^"']+)/i);
+    const channelName = html.match(/class="media-heading-name[^"]*">\s*([\s\S]*?)\s*<\/div>/i);
+    const channelHref = html.match(/class="media-by--a"[^>]*href="([^"]+)"/i);
+    const followers = html.match(/class="media-heading-num-followers">\s*([^<]+)/i);
+    const likes = html.match(/data-js="rumbles_up_votes">\s*([^<]+)/i);
+    const dislikes = html.match(/data-js="rumbles_down_votes">\s*([^<]+)/i);
+    const thumb = pickThumbnail(html);
+
+    let primary = null;
+    let primarySlug = null;
+    let secondary = null;
+    let secondarySlug = null;
+    const tags = [];
+    const catRe = /<a href=([^\s>]+) class="video-category-tag([^"]*)">\s*([^<]+)/gi;
+    let cm;
+    while ((cm = catRe.exec(html))) {
+      const label = unescapeHtml(cm[3]).trim();
+      const classes = cm[2];
+      const slug = categorySlugFromHref(cm[1]);
+      if (classes.includes("primary") && !primary) {
+        primary = label;
+        primarySlug = slug;
+      } else if (classes.includes("secondary") && !secondary) {
+        secondary = label;
+        secondarySlug = slug;
+      } else if (classes.includes("tag-tag")) tags.push(label);
+    }
+
+    return {
+      url: pageUrl,
+      slug,
+      embed_id: embed ? embed[1] : null,
+      video_id: videoId ? Number(videoId[1]) : null,
+      title: title ? stripTags(title[1]) : slug,
+      channel_name: channelName ? stripTags(channelName[1]) : "",
+      channel_url: channelHref ? absoluteUrl(channelHref[1]) : "",
+      thumbnail: thumb,
+      followers: followers
+        ? parseHumanNumber(followers[1].replace(/followers/i, ""))
+        : null,
+      likes: likes ? parseHumanNumber(likes[1]) : null,
+      dislikes: dislikes ? parseHumanNumber(dislikes[1]) : null,
+      primary_category: primary,
+      primary_category_slug: primarySlug,
+      secondary_category: secondary,
+      secondary_category_slug: secondarySlug,
+      tags,
+    };
+  }
+
+  function metaContent(html, key) {
+    const esc = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const patterns = [
+      new RegExp(
+        `<meta\\b[^>]*(?:property|name)=["']?${esc}["']?[^>]*\\bcontent=(["']?)([^"'\\s>]+)\\1`,
+        "i"
+      ),
+      new RegExp(
+        `<meta\\b[^>]*\\bcontent=(["'])([^"']+)\\1[^>]*(?:property|name)=["']?${esc}`,
+        "i"
+      ),
+    ];
+    for (const re of patterns) {
+      const m = html.match(re);
+      if (m) return unescapeHtml(m[2] || m[1] || "").trim();
+    }
+    return "";
+  }
+
+  function pickThumbnail(html) {
+    const fromMeta =
+      metaContent(html, "og:image") ||
+      metaContent(html, "twitter:image") ||
+      metaContent(html, "og:image:url");
+    if (fromMeta) return fromMeta;
+    const ld = html.match(/"thumbnailUrl"\s*:\s*"([^"]+)"/);
+    if (ld) return ld[1].replace(/\\u0026/g, "&").replace(/\\\//g, "/");
+    return "";
+  }
+
+  function categorySlugFromHref(href) {
+    const clean = String(href || "").replace(/^['"]|['"]$/g, "");
+    const m = clean.match(/\/category\/([^/?#]+)/i);
+    return m ? decodeURIComponent(m[1]) : null;
+  }
+
+  function extractJsonObject(html, fromIndex) {
+    const start = html.indexOf("{", fromIndex);
+    if (start < 0) return null;
+    let depth = 0;
+    let inString = false;
+    let escape = false;
+    for (let i = start; i < html.length; i++) {
+      const c = html[i];
+      if (inString) {
+        if (escape) escape = false;
+        else if (c === "\\") escape = true;
+        else if (c === '"') inString = false;
+        continue;
+      }
+      if (c === '"') inString = true;
+      else if (c === "{") depth += 1;
+      else if (c === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          try {
+            return JSON.parse(html.slice(start, i + 1));
+          } catch {
+            return null;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function parseCategoryGrid(html) {
+    const marker = html.search(/<rum-videos-grid\b[^>]*collection="category\.videos"/i);
+    if (marker < 0) return [];
+    const scriptAt = html.indexOf('<script type="application/json">', marker);
+    if (scriptAt < 0) return [];
+    const data = extractJsonObject(html, scriptAt);
+    const items = (data && data.items) || [];
+    const cards = [];
+    for (const item of items) {
+      const card = cardFromCategoryItem(item);
+      if (card) cards.push(card);
+    }
+    return cards;
+  }
+
+  function cardFromCategoryItem(item) {
+    if (!item || (item.object_type && item.object_type !== "video")) return null;
+    const isLive = item.live === true || item.livestream_status === 2;
+    if (!isLive) return null;
+    const by = item.by || {};
+    return {
+      video_id: Number(item.id),
+      slug: slugFromUrl(item.relative_url || item.url) || "",
+      url: item.url || absoluteUrl(item.relative_url),
+      title: item.title || "",
+      watching_now: Number(item.watching_now || 0),
+      channel_name: by.name || by.title || "",
+      channel_url: by.url || "",
+      thumbnail: item.thumb || "",
+      lifetime_views: item.views != null ? Number(item.views) : null,
+      likes:
+        item.rumble_votes && item.rumble_votes.num_votes_up != null
+          ? Number(item.rumble_votes.num_votes_up)
+          : null,
+      dislikes:
+        item.rumble_votes && item.rumble_votes.num_votes_down != null
+          ? Number(item.rumble_votes.num_votes_down)
+          : null,
+      verified: !!by.verified_badge,
+    };
+  }
+
+  function detailsFromDocument(doc, url) {
+    return parseStreamPage(doc.documentElement.outerHTML, url || location.href);
+  }
+
+  async function resolveUrl(raw, pageHtml) {
+    const text = String(raw || "").trim();
+    if (!text) throw new Error("Paste a Rumble livestream URL.");
+
+    const embed = text.match(EMBED_RE);
+    if (embed) {
+      const info = await embedInfo(embed[1]);
+      const path = info.l || "";
+      const pageUrl = path ? absoluteUrl(path) : text;
+      let details;
+      try {
+        details = await detailsFromPage(pageUrl, null);
+      } catch {
+        details = {
+          url: pageUrl,
+          slug: slugFromUrl(pageUrl) || "",
+          embed_id: embed[1],
+          video_id: info.vid ? Number(info.vid) : null,
+          title: info.title ? unescapeHtml(String(info.title)) : embed[1],
+          channel_name: (info.author && info.author.name) || "",
+          channel_url: (info.author && info.author.url) || "",
+          thumbnail: info.i || "",
+          followers: null,
+          likes: null,
+          dislikes: null,
+          primary_category: null,
+          primary_category_slug: null,
+          secondary_category: null,
+          secondary_category_slug: null,
+          tags: [],
+        };
+      }
+      details.embed_id = embed[1];
+      if (info.vid && !details.video_id) details.video_id = Number(info.vid);
+      return details;
+    }
+
+    const slug = slugFromUrl(text);
+    if (!slug) throw new Error("That does not look like a Rumble video or embed URL.");
+    return detailsFromPage(`${BASE}/${slug}`, pageHtml);
+  }
+
+  async function detailsFromPage(url, pageHtml) {
+    if (pageHtml) return parseStreamPage(pageHtml, url);
+    if (
+      onRumble() &&
+      slugFromUrl(location.href) &&
+      slugFromUrl(location.href) === slugFromUrl(url)
+    ) {
+      return detailsFromDocument(document, location.href);
+    }
+    const { status, url: finalUrl, text } = await fetchText(url);
+    if (status === 404) throw new Error("Rumble returned 404 for that URL.");
+    if (status !== 200) throw new Error(`Could not load the stream page (HTTP ${status}).`);
+    return parseStreamPage(text, finalUrl || url);
+  }
+
+  function emitProgress(onProgress, info) {
+    if (typeof onProgress === "function") onProgress(info);
+  }
+
+  async function listLivestreams(onProgress) {
+    const pages = {};
+    let hasNext = true;
+    let page = 1;
+    let found = 0;
+    while (hasNext && page <= MAX_PAGES) {
+      emitProgress(onProgress, {
+        phase: "global",
+        label: `Live catalog · page ${page}${found ? ` · ${found} streams` : ""}`,
+        percent: Math.min(68, 14 + page * 2),
+      });
+      const url =
+        page <= 1 ? `${BASE}/browse/live` : `${BASE}/browse/live?page=${page}`;
+      let result;
+      try {
+        result = await fetchText(url);
+      } catch (err) {
+        if (page === 1) throw err;
+        break;
+      }
+      if (result.status === 404) break;
+      const cards = parseLiveCards(result.text);
+      if (result.status === 200 && cards.length) {
+        pages[page] = cards;
+        found += cards.length;
+        hasNext = /rel=["']?next["']?/i.test(result.text);
+      } else {
+        hasNext = false;
+      }
+      page += 1;
+    }
+    const ordered = [];
+    const seen = new Set();
+    for (let p = 1; p <= MAX_PAGES; p++) {
+      for (const card of pages[p] || []) {
+        if (seen.has(card.video_id)) continue;
+        seen.add(card.video_id);
+        ordered.push(card);
+      }
+    }
+    return ordered;
+  }
+
+  async function getCatalog(force, onProgress) {
+    const now = Date.now();
+    if (!force && catalogCache && now - catalogAt < CATALOG_TTL_MS) {
+      emitProgress(onProgress, {
+        phase: "global",
+        label: `Using cached live catalog · ${catalogCache.length} streams`,
+        percent: 68,
+      });
+      return catalogCache;
+    }
+    catalogCache = await listLivestreams(onProgress);
+    catalogAt = now;
+    return catalogCache;
+  }
+
+  async function listCategoryLivestreams(slug, label, onProgress) {
+    const pages = {};
+    let hasNext = true;
+    let page = 1;
+    let found = 0;
+    const name = label || slug;
+    while (hasNext && page <= MAX_PAGES) {
+      emitProgress(onProgress, {
+        phase: "category",
+        label: `${name} · page ${page}${found ? ` · ${found} streams` : ""}`,
+        percent: Math.min(90, 70 + page * 3),
+      });
+      const url =
+        page <= 1
+          ? `${BASE}/category/${encodeURIComponent(slug)}`
+          : `${BASE}/category/${encodeURIComponent(slug)}?page=${page}`;
+      let result;
+      try {
+        result = await fetchText(url);
+      } catch (err) {
+        if (page === 1) throw err;
+        break;
+      }
+      if (result.status === 404) break;
+      const cards = parseCategoryGrid(result.text);
+      if (result.status === 200 && cards.length) {
+        pages[page] = cards;
+        found += cards.length;
+        hasNext = /rel=["']?next["']?/i.test(result.text);
+      } else {
+        hasNext = false;
+      }
+      page += 1;
+    }
+    const ordered = [];
+    const seen = new Set();
+    for (let p = 1; p <= MAX_PAGES; p++) {
+      for (const card of pages[p] || []) {
+        if (seen.has(card.video_id)) continue;
+        seen.add(card.video_id);
+        ordered.push(card);
+      }
+    }
+    ordered.sort((a, b) => b.watching_now - a.watching_now || a.video_id - b.video_id);
+    return ordered;
+  }
+
+  async function listEditorPicksLivestreams(onProgress) {
+    const pages = {};
+    let empty = 0;
+    let found = 0;
+    for (let page = 1; page <= 12; page++) {
+      emitProgress(onProgress, {
+        phase: "picks",
+        label: `Editor Picks · page ${page}${found ? ` · ${found} live` : ""}`,
+        percent: Math.min(92, 88 + page),
+      });
+      const url =
+        page <= 1 ? `${BASE}/editor-picks` : `${BASE}/editor-picks?page=${page}`;
+      let result;
+      try {
+        result = await fetchText(url);
+      } catch (err) {
+        if (page === 1) throw err;
+        break;
+      }
+      if (result.status === 404) break;
+      const cards = parseLiveCards(result.text);
+      if (result.status === 200 && cards.length) {
+        pages[page] = cards;
+        found += cards.length;
+        empty = 0;
+      } else {
+        empty += 1;
+        if (empty >= 2) break;
+      }
+      if (result.status === 200 && !/rel=["']?next["']?/i.test(result.text)) break;
+    }
+    const ordered = [];
+    const seen = new Set();
+    for (let p = 1; p <= 12; p++) {
+      for (const card of pages[p] || []) {
+        if (seen.has(card.video_id)) continue;
+        seen.add(card.video_id);
+        ordered.push(card);
+      }
+    }
+    ordered.sort((a, b) => b.watching_now - a.watching_now || a.video_id - b.video_id);
+    return ordered;
+  }
+
+  async function getEditorPicks(force, onProgress) {
+    const now = Date.now();
+    if (!force && picksCache && now - picksAt < CATALOG_TTL_MS) {
+      emitProgress(onProgress, {
+        phase: "picks",
+        label: `Using cached Editor Picks · ${picksCache.length} live`,
+        percent: 92,
+      });
+      return picksCache;
+    }
+    picksCache = await listEditorPicksLivestreams(onProgress);
+    picksAt = now;
+    return picksCache;
+  }
+
+  function compareToSet(details, catalog, watching) {
+    const list = catalog || [];
+    const mine =
+      watching && watching.num_watching_now != null
+        ? Number(watching.num_watching_now)
+        : 0;
+    const self = matchIndex(details, list);
+    let beaten = 0;
+    for (let i = 0; i < list.length; i++) {
+      if (i === self) continue;
+      if ((list[i].watching_now || 0) < mine) beaten += 1;
+    }
+    const others = self >= 0 ? list.length - 1 : list.length;
+    return {
+      listed: self >= 0,
+      beaten,
+      others,
+      total_live: list.length,
+      catalog: list,
+      ranked: summarizeRank(details, list, watching, "editor-picks"),
+    };
+  }
+
+  async function getCategoryCatalog(slug, force, label, onProgress) {
+    const now = Date.now();
+    const hit = categoryCache[slug];
+    if (!force && hit && now - hit.at < CATALOG_TTL_MS) {
+      emitProgress(onProgress, {
+        phase: "category",
+        label: `Using cached ${label || slug} catalog · ${hit.cards.length} streams`,
+        percent: 88,
+      });
+      return hit.cards;
+    }
+    const cards = await listCategoryLivestreams(slug, label, onProgress);
+    categoryCache[slug] = { at: now, cards };
+    return cards;
+  }
+
+  function matchIndex(details, catalog) {
+    for (let i = 0; i < catalog.length; i++) {
+      const card = catalog[i];
+      if (details.video_id && card.video_id === details.video_id) return i;
+      if (details.slug && card.slug === details.slug) return i;
+    }
+    return -1;
+  }
+
+  function insertByViewers(catalog, details, viewers) {
+    const card = {
+      video_id: details.video_id || 0,
+      slug: details.slug,
+      url: details.url,
+      title: details.title,
+      watching_now: viewers,
+      channel_name: details.channel_name,
+      channel_url: details.channel_url,
+      thumbnail: details.thumbnail,
+    };
+    let index = 0;
+    while (index < catalog.length && catalog[index].watching_now > viewers) index += 1;
+    catalog.splice(index, 0, card);
+    return index;
+  }
+
+  function neighbors(catalog, index) {
+    const start = Math.max(0, index - NEIGHBOR_WINDOW);
+    const end = Math.min(catalog.length, index + NEIGHBOR_WINDOW + 1);
+    const rows = [];
+    for (let i = start; i < end; i++) {
+      rows.push(Object.assign({ rank: i + 1, is_target: i === index }, catalog[i]));
+    }
+    return rows;
+  }
+
+  function summarizeRank(details, catalogIn, watching, sourceIfFound) {
+    const catalog = catalogIn.slice();
+    const exact =
+      watching && watching.num_watching_now != null ? watching.num_watching_now : null;
+    if (exact != null && details) {
+      const hit = matchIndex(details, catalog);
+      if (hit >= 0) {
+        catalog[hit] = Object.assign({}, catalog[hit], { watching_now: exact });
+        catalog.sort(
+          (a, b) =>
+            b.watching_now - a.watching_now || (a.video_id || 0) - (b.video_id || 0)
+        );
+      }
+    }
+    let index = matchIndex(details, catalog);
+    const found = index >= 0;
+    let rankSource = sourceIfFound;
+    if (index < 0 && exact != null) {
+      index = insertByViewers(catalog, details, exact);
+      rankSource =
+        watching && watching.is_live ? "estimated" : "estimated-offline";
+    } else if (index < 0) {
+      rankSource = watching && watching.is_live === false ? "not-live" : "not-in-catalog";
+    }
+    const rank = index >= 0 ? index + 1 : null;
+    const catalogSize = catalog.length;
+    const percentile =
+      rank && catalogSize
+        ? Math.round(10 * (100 * (1 - (rank - 1) / catalogSize))) / 10
+        : null;
+    const topPercent =
+      rank && catalogSize ? Math.round(10000 * (rank / catalogSize)) / 100 : null;
+    return {
+      catalog,
+      rank,
+      catalog_size: catalogSize,
+      found_in_catalog: found,
+      estimated: !found && rank != null,
+      rank_source: rankSource,
+      percentile,
+      top_percent: topPercent,
+      ahead: rank ? rank - 1 : null,
+      behind: rank ? catalogSize - rank : null,
+      neighbors: index >= 0 ? neighbors(catalog, index) : [],
+    };
+  }
+
+  async function rankUrl(url, opts) {
+    opts = opts || {};
+    const p = opts.onProgress;
+    if (opts.quick) {
+      emitProgress(p, { phase: "watching", label: "Refreshing viewers…", percent: 40 });
+    } else {
+      emitProgress(p, { phase: "stream", label: "Loading stream…", percent: 6 });
+    }
+    const details =
+      opts.details && opts.quick
+        ? opts.details
+        : await resolveUrl(url, opts.pageHtml || null);
+    const refresh = !!opts.refresh && !opts.quick;
+    if (!opts.quick) {
+      emitProgress(p, { phase: "global", label: "Loading live catalog…", percent: 12 });
+    }
+    const catalog = await getCatalog(refresh, p);
+
+    const wanted = [];
+    if (details.primary_category_slug) {
+      wanted.push({
+        role: "primary",
+        label: details.primary_category,
+        slug: details.primary_category_slug,
+      });
+    }
+    if (
+      details.secondary_category_slug &&
+      details.secondary_category_slug !== details.primary_category_slug
+    ) {
+      wanted.push({
+        role: "secondary",
+        label: details.secondary_category,
+        slug: details.secondary_category_slug,
+      });
+    }
+
+    const categoryLists = [];
+    if (!opts.quick) {
+      for (const cat of wanted) {
+        try {
+          const cards = await getCategoryCatalog(cat.slug, refresh, cat.label, p);
+          if (cards.length) categoryLists.push({ cat, cards });
+        } catch {
+          /* category page missing or blocked — keep global rank */
+        }
+      }
+    } else {
+      for (const cat of wanted) {
+        const hit = categoryCache[cat.slug];
+        if (hit && hit.cards && hit.cards.length) {
+          categoryLists.push({ cat, cards: hit.cards });
+        }
+      }
+    }
+
+    let picks = [];
+    if (!opts.quick) {
+      try {
+        picks = await getEditorPicks(refresh, p);
+      } catch {
+        picks = [];
+      }
+    } else if (picksCache) {
+      picks = picksCache;
+    }
+
+    emitProgress(p, {
+      phase: "watching",
+      label: opts.quick ? "Refreshing viewers…" : "Watching now…",
+      percent: 93,
+    });
+    let watching = null;
+    if (details.video_id) {
+      try {
+        watching = await watchingNow(details.video_id);
+      } catch {
+        watching = null;
+      }
+    }
+
+    const global = summarizeRank(details, catalog, watching, "browse/live");
+    const viewers = watching
+      ? watching.num_watching_now
+      : global.rank
+        ? global.catalog[global.rank - 1].watching_now
+        : null;
+    const viewerShare = audienceShare(global.catalog, viewers);
+    const editor_picks = compareToSet(details, picks, watching);
+
+    const category_ranks = [];
+    for (const { cat, cards } of categoryLists) {
+      const ranked = summarizeRank(details, cards, watching, "category");
+      const likeValue =
+        details.likes != null
+          ? details.likes
+          : (() => {
+              const i = matchIndex(details, cards);
+              return i >= 0 ? cards[i].likes : null;
+            })();
+      const liked = summarizeByField(details, ranked.catalog, likeValue, "likes");
+      category_ranks.push({
+        role: cat.role,
+        label: cat.label,
+        slug: cat.slug,
+        url: `${BASE}/category/${encodeURIComponent(cat.slug)}`,
+        rank: ranked.rank,
+        catalog_size: ranked.catalog_size,
+        found_in_catalog: ranked.found_in_catalog,
+        estimated: ranked.estimated,
+        rank_source: ranked.rank_source,
+        percentile: ranked.percentile,
+        top_percent: ranked.top_percent,
+        ahead: ranked.ahead,
+        behind: ranked.behind,
+        neighbors: ranked.neighbors,
+        catalog: ranked.catalog,
+        likes: likeValue,
+        like_rank: liked.rank,
+        like_catalog_size: liked.catalog_size,
+        like_estimated: liked.estimated,
+        like_top_percent: liked.top_percent,
+        like_neighbors: liked.neighbors,
+        viewer_share: audienceShare(ranked.catalog, viewers),
+        like_share: audienceShareField(liked.catalog, likeValue, "likes"),
+      });
+    }
+
+    emitProgress(p, { phase: "done", label: "Done", percent: 100 });
+    return {
+      stream: details,
+      watching,
+      catalog: global.catalog,
+      rank: global.rank,
+      catalog_size: global.catalog_size,
+      found_in_catalog: global.found_in_catalog,
+      estimated: global.estimated,
+      rank_source: global.rank_source,
+      viewers,
+      percentile: global.percentile,
+      top_percent: global.top_percent,
+      ahead: global.ahead,
+      behind: global.behind,
+      neighbors: global.neighbors,
+      category_ranks,
+      viewer_share: viewerShare,
+      editor_picks,
+      fetched_at: Date.now() / 1000,
+    };
+  }
+
+  function audienceShare(catalog, mine, field) {
+    return audienceShareField(catalog, mine, field || "watching_now");
+  }
+
+  function audienceShareField(catalog, mine, field) {
+    const total = (catalog || []).reduce((sum, card) => sum + (Number(card[field]) || 0), 0);
+    const us = Number(mine) || 0;
+    if (total <= 0) return { total: 0, mine: us, percent: null };
+    return {
+      total,
+      mine: us,
+      percent: Math.round((10000 * us) / total) / 100,
+    };
+  }
+
+  function viewerHistogramBuckets() {
+    const buckets = [];
+    for (let n = 0; n <= 10; n++) buckets.push({ min: n, max: n, label: String(n) });
+    return buckets.concat([
+      { min: 11, max: 15, label: "11–15" },
+      { min: 16, max: 25, label: "16–25" },
+      { min: 26, max: 50, label: "26–50" },
+      { min: 51, max: 100, label: "51–100" },
+      { min: 101, max: 250, label: "101–250" },
+      { min: 251, max: 500, label: "251–500" },
+      { min: 501, max: 1000, label: "501–1k" },
+      { min: 1001, max: 2500, label: "1k–2.5k" },
+      { min: 2501, max: Infinity, label: "2.5k+" },
+    ]);
+  }
+
+  function summarizeByField(details, catalogIn, value, field) {
+    const catalog = (catalogIn || []).map((c) => Object.assign({}, c));
+    let index = matchIndex(details, catalog);
+    const found = index >= 0;
+    if (value != null) {
+      if (index >= 0) catalog[index][field] = value;
+      else {
+        catalog.push({
+          video_id: details.video_id || 0,
+          slug: details.slug,
+          url: details.url,
+          title: details.title,
+          watching_now: 0,
+          likes: field === "likes" ? value : details.likes,
+          channel_name: details.channel_name,
+          channel_url: details.channel_url,
+          thumbnail: details.thumbnail,
+        });
+      }
+      catalog.sort(
+        (a, b) => (b[field] || 0) - (a[field] || 0) || (a.video_id || 0) - (b.video_id || 0)
+      );
+      index = matchIndex(details, catalog);
+    }
+    const rank = index >= 0 ? index + 1 : null;
+    const catalogSize = catalog.length;
+    const topPercent =
+      rank && catalogSize ? Math.round(10000 * (rank / catalogSize)) / 100 : null;
+    return {
+      catalog,
+      rank,
+      catalog_size: catalogSize,
+      found_in_catalog: found,
+      estimated: !found && rank != null,
+      top_percent: topPercent,
+      neighbors: index >= 0 ? neighbors(catalog, index) : [],
+    };
+  }
+
+  function viewerHistogram(catalog, value, field) {
+    field = field || "watching_now";
+    const buckets = viewerHistogramBuckets();
+    const counts = buckets.map(() => 0);
+    const list = catalog || [];
+    for (const card of list) {
+      const v = Math.max(0, Number(card[field]) || 0);
+      const i = buckets.findIndex((b) => v >= b.min && v <= b.max);
+      if (i >= 0) counts[i] += 1;
+    }
+    const total = list.length;
+    const you = value == null || Number.isNaN(Number(value)) ? null : Math.max(0, Number(value));
+    return buckets.map((b, i) => ({
+      min: b.min,
+      max: b.max,
+      label: b.label,
+      count: counts[i],
+      percent: total ? Math.round((1000 * counts[i]) / total) / 10 : 0,
+      isYou: you != null && you >= b.min && you <= b.max,
+    }));
+  }
+
+  function fmt(n) {
+    if (n == null || Number.isNaN(n)) return "—";
+    return Number(n).toLocaleString("en-US");
+  }
+
+  function fmtShare(p) {
+    if (p == null || Number.isNaN(p)) return "—";
+    if (p > 0 && p < 0.01) return "<0.01%";
+    if (p < 1) return `${p.toFixed(2)}%`;
+    if (p < 10) return `${p.toFixed(1)}%`;
+    return `${Math.round(p)}%`;
+  }
+
+  function escapeHtml(s) {
+    return String(s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function uiTemplate(overlay) {
+    return `
+      <div class="rr ${overlay ? "rr-overlay" : ""}">
+        ${overlay ? `<button type="button" class="rr-close" data-rr="close" aria-label="Close">×</button>` : ""}
+        <header class="top">
+          <div class="brand">
+            <span class="mark" aria-hidden="true"></span>
+            <div>
+              <p class="eyebrow">Rumble · live catalog</p>
+              <h1>Rank a livestream</h1>
+            </div>
+          </div>
+          <p class="live-meta" data-rr="liveMeta"></p>
+        </header>
+        <div class="install" data-rr="install" hidden></div>
+        <form class="search" data-rr="form">
+          <label for="rr-url">Stream URL</label>
+          <div class="row">
+            <input id="rr-url" data-rr="url" type="url" autocomplete="off" spellcheck="false"
+              placeholder="https://rumble.com/v… or an embed URL" required>
+            <button type="submit" data-rr="go">Rank it</button>
+            <button type="button" class="ghost" data-rr="refetch" disabled>Refetch</button>
+          </div>
+          <p class="hint">Reads Rumble’s public live listing and the watching-now service. No API key. <span data-rr="stamp"></span></p>
+          <label class="auto">
+            <input type="checkbox" data-rr="auto">
+            <span>Auto-refresh every</span>
+            <select data-rr="autoEvery">
+              <option value="60000">1 min</option>
+              <option value="300000" selected>5 min</option>
+              <option value="600000">10 min</option>
+            </select>
+          </label>
+          <label class="auto">
+            <input type="checkbox" data-rr="publish" checked>
+            <span>Publish to local API</span>
+            <span class="api-dot" data-rr="apiDot" title="Local API"></span>
+            <span data-rr="apiLabel">offline</span>
+          </label>
+        </form>
+        <div class="progress" data-rr="progress" hidden>
+          <div class="progress-track">
+            <div class="progress-fill" data-rr="progressFill"></div>
+          </div>
+          <p class="progress-label" data-rr="progressLabel">Loading…</p>
+        </div>
+        <p class="status" data-rr="status" hidden></p>
+        <section class="result" data-rr="result" hidden>
+          <article class="hero">
+            <img data-rr="thumb" alt="" referrerpolicy="no-referrer" hidden>
+            <div class="hero-copy">
+              <p class="kicker" data-rr="kicker">LIVE</p>
+              <h2 data-rr="title"></h2>
+              <p class="byline" data-rr="byline"></p>
+              <p class="cats" data-rr="cats"></p>
+            </div>
+            <div class="score-row" data-rr="scores"></div>
+          </article>
+          <p class="estimate-note" data-rr="estimate" hidden></p>
+          <ul class="stats" data-rr="stats"></ul>
+          <section class="charts">
+            <div class="charts-head">
+              <h3>Viewer and like mix</h3>
+              <p>Share of live streams at each watching or like count. Your bucket is the bright bar. Like charts are category-only.</p>
+            </div>
+            <div class="chart-stack" data-rr="charts"></div>
+          </section>
+          <div class="board-wrap">
+            <div class="board-head">
+              <div>
+                <h3>Around this stream</h3>
+                <div class="board-tabs" data-rr="tabs"></div>
+              </div>
+              <button type="button" class="text-btn" data-rr="toggleAll">Show full leaderboard</button>
+            </div>
+            <ol class="board" data-rr="board"></ol>
+          </div>
+        </section>
+        <footer>
+          <p>Official Live Stream API is creator-only (<code>/-livestream-api/get-data</code>). Global rank uses <code>/browse/live</code>; category rank uses <code>/category/…</code> live grids.</p>
+          <p>On a Rumble tab, use the <a data-rr="bookmark" href="#">Rank on Rumble</a> bookmarklet.</p>
+        </footer>
+      </div>`;
+  }
+
+  function bindUI(root, opts) {
+    const $ = (name) => root.querySelector(`[data-rr="${name}"]`);
+    const form = $("form");
+    const urlInput = $("url");
+    const go = $("go");
+    const refetch = $("refetch");
+    const stamp = $("stamp");
+    const statusEl = $("status");
+    const resultEl = $("result");
+    const boardEl = $("board");
+    const toggleAll = $("toggleAll");
+    const liveMeta = $("liveMeta");
+    const install = $("install");
+    const autoBox = $("auto");
+    const autoEvery = $("autoEvery");
+    const publishBox = $("publish");
+    const apiDot = $("apiDot");
+    const apiLabel = $("apiLabel");
+    let lastPayload = null;
+    let showAll = false;
+    let boardKey = "global";
+    let ranking = false;
+    let autoTimer = null;
+    let nextAutoAt = null;
+
+    function storageGet(key, fallback) {
+      try {
+        const v = localStorage.getItem(key);
+        return v == null ? fallback : v;
+      } catch {
+        return fallback;
+      }
+    }
+
+    function storageSet(key, value) {
+      try {
+        localStorage.setItem(key, value);
+      } catch {
+        /* ignore */
+      }
+    }
+
+    function currentUrl() {
+      return (
+        (urlInput && urlInput.value.trim()) ||
+        (lastPayload && lastPayload.stream && lastPayload.stream.url) ||
+        ""
+      );
+    }
+
+    function stopAuto() {
+      if (autoTimer) {
+        clearTimeout(autoTimer);
+        autoTimer = null;
+      }
+      nextAutoAt = null;
+    }
+
+    function scheduleAuto() {
+      stopAuto();
+      if (!autoBox || !autoBox.checked) return;
+      const ms = Number(autoEvery && autoEvery.value) || 300000;
+      nextAutoAt = Date.now() + ms;
+      autoTimer = setTimeout(() => {
+        const url = currentUrl();
+        if (url && !ranking) runRank(url, "full");
+        else scheduleAuto();
+      }, ms);
+      if (lastPayload) renderMeta(lastPayload.catalog_size, lastPayload.fetched_at);
+    }
+
+    function showStatus(msg) {
+      statusEl.hidden = !msg;
+      statusEl.textContent = msg || "";
+    }
+
+    function setProgress(info) {
+      const wrap = $("progress");
+      const fill = $("progressFill");
+      const label = $("progressLabel");
+      if (!wrap || !fill || !label) return;
+      if (!info || info.phase === "done") {
+        wrap.hidden = true;
+        wrap.classList.remove("indeterminate");
+        fill.style.width = "100%";
+        return;
+      }
+      wrap.hidden = false;
+      label.textContent = info.label || "Loading…";
+      if (info.percent == null) {
+        wrap.classList.add("indeterminate");
+        fill.style.width = "35%";
+      } else {
+        wrap.classList.remove("indeterminate");
+        fill.style.width = `${Math.max(4, Math.min(100, info.percent))}%`;
+      }
+    }
+
+    function setApiStatus(ok) {
+      if (apiDot) apiDot.classList.toggle("on", !!ok);
+      if (apiLabel) apiLabel.textContent = ok ? "connected" : "offline";
+    }
+
+    async function pingApi() {
+      try {
+        const res = await fetch(`${localApiBase()}/api/health`);
+        setApiStatus(res.ok);
+        return res.ok;
+      } catch {
+        setApiStatus(false);
+        return false;
+      }
+    }
+
+    async function publishSnapshot(data) {
+      if (publishBox && !publishBox.checked) return;
+      try {
+        const res = await fetch(`${localApiBase()}/api/ingest`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(data),
+        });
+        setApiStatus(res.ok);
+      } catch {
+        setApiStatus(false);
+      }
+    }
+
+    function renderMeta(count, fetchedAt) {
+      liveMeta.textContent = count
+        ? `${fmt(count)} streams live on Rumble right now`
+        : canReadCatalog()
+          ? "Scanning the live catalog…"
+          : "Catalog needs the bookmarklet or extension";
+      if (stamp) {
+        const parts = [];
+        if (fetchedAt) parts.push(`Updated ${new Date(fetchedAt * 1000).toLocaleTimeString()}`);
+        if (autoBox && autoBox.checked && nextAutoAt) {
+          parts.push(`next ${new Date(nextAutoAt).toLocaleTimeString()}`);
+        }
+        stamp.textContent = parts.join(" · ");
+      }
+    }
+
+    function rowHtml(row) {
+      const thumb = row.thumbnail
+        ? `<img src="${row.thumbnail}" alt="" referrerpolicy="no-referrer">`
+        : `<span class="thumb-gap"></span>`;
+      return `<li class="${row.is_target ? "target" : ""}">
+        <span class="pos">#${row.rank}</span>
+        ${thumb}
+        <a class="who" href="${row.url || "#"}" target="_blank" rel="noopener">
+          <strong>${escapeHtml(row.title || "Untitled")}</strong>
+          <span>${escapeHtml(row.channel_name || "Unknown channel")}</span>
+        </a>
+        <span class="metrics">
+          <span class="viewers">${fmt(row.watching_now)}</span>
+          ${row.likes != null ? `<span class="likes">${fmt(row.likes)} likes</span>` : ""}
+        </span>
+      </li>`;
+    }
+
+    function boardSource(data, key) {
+      if (key === "global") {
+        return {
+          label: "Global",
+          neighbors: data.neighbors,
+          catalog: data.catalog,
+        };
+      }
+      if (key === "picks" && data.editor_picks && data.editor_picks.ranked) {
+        return {
+          label: "Editor Picks",
+          neighbors: data.editor_picks.ranked.neighbors,
+          catalog: data.editor_picks.ranked.catalog,
+        };
+      }
+      const cat = (data.category_ranks || []).find((c) => c.slug === key);
+      if (!cat) return { label: key, neighbors: [], catalog: [] };
+      return { label: cat.label, neighbors: cat.neighbors, catalog: cat.catalog };
+    }
+
+    function renderTabs(data) {
+      const tabs = $("tabs");
+      const items = [{ key: "global", label: "Global" }].concat(
+        (data.category_ranks || []).map((c) => ({ key: c.slug, label: c.label }))
+      );
+      if (data.editor_picks && data.editor_picks.total_live) {
+        items.push({ key: "picks", label: "Editor Picks" });
+      }
+      if (!items.some((t) => t.key === boardKey)) boardKey = "global";
+      tabs.innerHTML = items
+        .map(
+          (t) =>
+            `<button type="button" class="tab-btn${t.key === boardKey ? " active" : ""}" data-board="${escapeHtml(t.key)}">${escapeHtml(t.label)}</button>`
+        )
+        .join("");
+      tabs.querySelectorAll("[data-board]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          boardKey = btn.getAttribute("data-board");
+          showAll = false;
+          renderTabs(data);
+          renderBoard(data);
+        });
+      });
+    }
+
+    function renderBoard(data) {
+      const src = boardSource(data, boardKey);
+      let rows = src.neighbors || [];
+      if (showAll && src.catalog) {
+        rows = src.catalog.map((row, i) =>
+          Object.assign({}, row, {
+            rank: i + 1,
+            is_target:
+              (data.stream.video_id && row.video_id === data.stream.video_id) ||
+              (data.stream.slug && row.slug === data.stream.slug),
+          })
+        );
+      }
+      boardEl.innerHTML = rows.map(rowHtml).join("") || "<li>No nearby streams.</li>";
+      toggleAll.textContent = showAll ? "Show neighborhood" : "Show full leaderboard";
+    }
+
+    function rankLabel(rank, estimated) {
+      if (!rank) return "—";
+      return estimated ? `~#${rank}` : `#${rank}`;
+    }
+
+    function renderScores(data) {
+      const blocks = [
+        {
+          label: data.estimated ? "Global · est." : "Global",
+          rank: data.rank,
+          of: data.catalog_size,
+          top: data.top_percent,
+          estimated: !!data.estimated,
+          share: data.viewer_share,
+        },
+      ].concat(
+        (data.category_ranks || []).map((c) => ({
+          label: c.estimated ? `${c.label} · est.` : c.label,
+          rank: c.rank,
+          of: c.catalog_size,
+          top: c.top_percent,
+          estimated: !!c.estimated,
+          share: c.viewer_share,
+          likeRank: c.like_rank,
+          likeOf: c.like_catalog_size,
+          likeEstimated: !!c.like_estimated,
+          likeShare: c.like_share,
+        }))
+      );
+      const picks = data.editor_picks;
+      if (picks && picks.others != null) {
+        blocks.push({
+          label: picks.listed ? "Editor Pick" : "vs Editor Picks",
+          rank: picks.listed && picks.ranked ? picks.ranked.rank : null,
+          of: picks.total_live,
+          top: picks.listed && picks.ranked ? picks.ranked.top_percent : null,
+          estimated: false,
+          better: picks.beaten,
+          betterOf: picks.others,
+        });
+      }
+      $("scores").innerHTML = blocks
+        .map(
+          (b) => `<div class="score${b.estimated ? " estimated" : ""}">
+            <p class="score-label">${escapeHtml(b.label)}</p>
+            <p class="score-num">${
+              b.rank
+                ? rankLabel(b.rank, b.estimated)
+                : b.better != null
+                  ? fmt(b.better)
+                  : "—"
+            }</p>
+            <p class="score-of">${
+              b.rank
+                ? b.estimated
+                  ? `of ${fmt(b.of)} live · not on the list yet`
+                  : `of ${fmt(b.of)} live · top ${b.top}%`
+                : b.better != null
+                  ? `of ${fmt(b.betterOf)} live Editor Picks`
+                  : "not listed"
+            }</p>
+            ${
+              b.better != null && b.rank
+                ? `<p class="score-of">better than ${fmt(b.better)} of ${fmt(b.betterOf)} live picks</p>`
+                : ""
+            }
+            ${
+              b.share && b.share.percent != null
+                ? `<p class="score-of">${fmtShare(b.share.percent)} of ${fmt(b.share.total)} viewers</p>`
+                : ""
+            }
+            ${
+              b.likeRank
+                ? `<p class="score-of">${b.likeEstimated ? "likes est. " : "likes "}${rankLabel(b.likeRank, b.likeEstimated)} of ${fmt(b.likeOf)}${
+                    b.likeShare && b.likeShare.percent != null
+                      ? ` · ${fmtShare(b.likeShare.percent)} of likes`
+                      : ""
+                  }</p>`
+                : ""
+            }
+          </div>`
+        )
+        .join("");
+    }
+
+    function renderEstimateNote(data) {
+      const note = $("estimate");
+      if (!note) return;
+      const bits = [];
+      if (data.estimated) {
+        bits.push(
+          `Not on /browse/live yet. Global rank ~#${data.rank} of ${fmt(data.catalog_size)} from ${fmt(data.viewers)} watching.`
+        );
+      }
+      for (const c of data.category_ranks || []) {
+        if (c.estimated && c.rank) {
+          bits.push(
+            `Not on ${c.label} live yet. Estimated ~#${c.rank} of ${fmt(c.catalog_size)}.`
+          );
+        }
+      }
+      note.hidden = !bits.length;
+      note.textContent = bits.join(" ");
+    }
+
+    function renderStats(data) {
+      const items = [
+        ["Watching now", fmt(data.viewers)],
+        [
+          "Of all viewers",
+          data.viewer_share && data.viewer_share.percent != null
+            ? fmtShare(data.viewer_share.percent)
+            : "—",
+        ],
+        ["Likes", fmt(data.stream && data.stream.likes)],
+        [
+          data.estimated ? "Global (est.)" : "Global",
+          data.rank ? `${rankLabel(data.rank, data.estimated)} / ${fmt(data.catalog_size)}` : "—",
+        ],
+      ];
+      for (const c of data.category_ranks || []) {
+        items.push([
+          c.estimated ? `${c.label} (est.)` : c.label,
+          c.rank ? `${rankLabel(c.rank, c.estimated)} / ${fmt(c.catalog_size)}` : "—",
+        ]);
+        if (c.viewer_share && c.viewer_share.percent != null) {
+          items.push([`Of ${c.label} viewers`, fmtShare(c.viewer_share.percent)]);
+        }
+        if (c.like_rank) {
+          items.push([
+            `${c.label} likes${c.like_estimated ? " (est.)" : ""}`,
+            `${rankLabel(c.like_rank, c.like_estimated)} / ${fmt(c.like_catalog_size)}`,
+          ]);
+        }
+      }
+      if (data.editor_picks && data.editor_picks.others != null) {
+        items.push([
+          "Better than Editor Picks",
+          `${fmt(data.editor_picks.beaten)} / ${fmt(data.editor_picks.others)} live`,
+        ]);
+      }
+      $("stats").innerHTML = items
+        .map(
+          ([label, value]) =>
+            `<li><span class="label">${label}</span><span class="value">${value}</span></li>`
+        )
+        .join("");
+    }
+
+    function chartHtml(title, catalog, value, field, unit) {
+      field = field || "watching_now";
+      unit = unit || "viewers";
+      const bins = viewerHistogram(catalog || [], value, field);
+      const peak = Math.max(1, ...bins.map((b) => b.percent));
+      const you = bins.find((b) => b.isYou);
+      const bars = bins
+        .map((b) => {
+          const h = Math.max(b.percent ? 6 : 2, Math.round((b.percent / peak) * 108));
+          const tip = `${b.label} ${unit}: ${b.count} streams (${b.percent}%)`;
+          return `<div class="chart-col${b.isYou ? " you" : ""}" title="${escapeHtml(tip)}">
+            <span class="chart-pct">${
+              b.count
+                ? `<span class="chart-n">${fmt(b.count)}</span><span class="chart-p">${b.percent}%</span>`
+                : ""
+            }</span>
+            <span class="chart-bar-slot"><span class="chart-bar" style="height:${h}px"></span></span>
+            <span class="chart-x">${escapeHtml(b.label)}</span>
+          </div>`;
+        })
+        .join("");
+      const stand = you
+        ? `This stream (${fmt(value)} ${unit}) sits with ${fmt(you.count)} streams (${you.percent}%) at ${you.label} ${unit}.`
+        : "This stream is not in the plotted catalog.";
+      return `<figure class="chart">
+        <figcaption>
+          <strong>${escapeHtml(title)}</strong>
+          <span>${fmt((catalog || []).length)} live</span>
+        </figcaption>
+        <div class="chart-plot" aria-label="${escapeHtml(title)} distribution">${bars}</div>
+        <p class="chart-stand">${escapeHtml(stand)}</p>
+      </figure>`;
+    }
+
+    function renderCharts(data) {
+      const host = $("charts");
+      if (!host) return;
+      const groups = [
+        `<div class="chart-grid">${chartHtml("Global · watching", data.catalog, data.viewers, "watching_now", "viewers")}</div>`,
+      ];
+      for (const c of data.category_ranks || []) {
+        groups.push(`<div class="chart-grid">
+          ${chartHtml(`${c.label} · watching`, c.catalog, data.viewers, "watching_now", "viewers")}
+          ${chartHtml(`${c.label} · likes`, c.catalog, c.likes, "likes", "likes")}
+        </div>`);
+      }
+      host.innerHTML = groups.join("");
+    }
+
+    function renderResult(data, keepBoard) {
+      lastPayload = data;
+      resultEl.hidden = false;
+      if (refetch) refetch.disabled = false;
+      if (!keepBoard) boardKey = "global";
+      const stream = data.stream;
+      const live = data.watching && data.watching.is_live;
+      const kicker = $("kicker");
+      kicker.textContent = live
+        ? "LIVE"
+        : ((data.watching && data.watching.status_label) || "STREAM").toUpperCase();
+      kicker.classList.toggle("off", !live);
+      $("title").textContent = stream.title || stream.slug;
+      $("byline").textContent = stream.channel_name || stream.url;
+      $("cats").innerHTML = (data.category_ranks || [])
+        .map(
+          (c) =>
+            `<a href="${c.url}" target="_blank" rel="noopener">${escapeHtml(c.label)}</a>`
+        )
+        .join(" · ") ||
+        [stream.primary_category, stream.secondary_category].filter(Boolean).join(" · ");
+      const heroThumb = $("thumb");
+      const listed =
+        data.catalog &&
+        data.catalog.find(
+          (c) =>
+            (stream.video_id && c.video_id === stream.video_id) ||
+            (stream.slug && c.slug === stream.slug)
+        );
+      const thumbUrl = stream.thumbnail || (listed && listed.thumbnail) || "";
+      if (thumbUrl) {
+        heroThumb.hidden = false;
+        heroThumb.referrerPolicy = "no-referrer";
+        heroThumb.src = thumbUrl;
+      } else {
+        heroThumb.removeAttribute("src");
+        heroThumb.hidden = true;
+      }
+      heroThumb.alt = stream.title || "";
+      renderScores(data);
+      renderEstimateNote(data);
+      renderMeta(data.catalog_size, data.fetched_at);
+      renderStats(data);
+      renderCharts(data);
+      renderTabs(data);
+      renderBoard(data);
+      publishSnapshot(data);
+    }
+
+    async function runRank(url, mode) {
+      mode = mode || "full";
+      const quick = mode === "quick";
+      if (ranking) return;
+      ranking = true;
+      showStatus("");
+      go.disabled = true;
+      if (refetch) refetch.disabled = true;
+      go.textContent = quick ? "Rank it" : "Ranking…";
+      if (refetch) refetch.textContent = quick ? "Refetching…" : "Refetch";
+      if (!quick) renderMeta(null);
+      setProgress({
+        phase: "start",
+        label: quick ? "Refreshing viewers…" : "Starting…",
+        percent: 4,
+      });
+      try {
+        if (!canReadCatalog()) {
+          throw new Error(
+            "This page cannot read rumble.com/browse/live (no CORS). Load the folder as an unpacked extension, or click the bookmarklet on a Rumble tab."
+          );
+        }
+        const samePage =
+          onRumble() && slugFromUrl(location.href) && slugFromUrl(location.href) === slugFromUrl(url);
+        const sameStream =
+          lastPayload &&
+          lastPayload.stream &&
+          slugFromUrl(lastPayload.stream.url) === slugFromUrl(url);
+        const data = await rankUrl(url, {
+          pageHtml: samePage && !quick ? document.documentElement.outerHTML : null,
+          quick: quick && sameStream,
+          details: quick && sameStream ? lastPayload.stream : null,
+          onProgress: setProgress,
+        });
+        if (!quick) showAll = false;
+        renderResult(data, quick);
+      } catch (err) {
+        if (!quick) resultEl.hidden = true;
+        showStatus(err.message || String(err));
+      } finally {
+        ranking = false;
+        setProgress({ phase: "done" });
+        go.disabled = false;
+        go.textContent = "Rank it";
+        if (refetch) {
+          refetch.disabled = !urlInput.value.trim();
+          refetch.textContent = "Refetch";
+        }
+        scheduleAuto();
+      }
+    }
+
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      runRank(urlInput.value.trim(), "full");
+    });
+    if (refetch) {
+      refetch.addEventListener("click", () => {
+        const url = urlInput.value.trim() || (lastPayload && lastPayload.stream && lastPayload.stream.url);
+        if (url) runRank(url, "quick");
+      });
+    }
+    toggleAll.addEventListener("click", () => {
+      showAll = !showAll;
+      if (lastPayload) renderBoard(lastPayload);
+    });
+    if (autoBox) {
+      autoBox.checked = storageGet("rr-auto", "") === "1";
+      if (autoEvery) {
+        const saved = storageGet("rr-auto-ms", "300000");
+        if ([...autoEvery.options].some((o) => o.value === saved)) autoEvery.value = saved;
+      }
+      autoBox.addEventListener("change", () => {
+        storageSet("rr-auto", autoBox.checked ? "1" : "0");
+        if (autoBox.checked) scheduleAuto();
+        else {
+          stopAuto();
+          if (lastPayload) renderMeta(lastPayload.catalog_size, lastPayload.fetched_at);
+        }
+      });
+    }
+    if (autoEvery) {
+      autoEvery.addEventListener("change", () => {
+        storageSet("rr-auto-ms", autoEvery.value);
+        if (autoBox && autoBox.checked) scheduleAuto();
+      });
+    }
+    if (publishBox) {
+      publishBox.checked = storageGet("rr-publish", "1") !== "0";
+      publishBox.addEventListener("change", () => {
+        storageSet("rr-publish", publishBox.checked ? "1" : "0");
+        if (publishBox.checked) pingApi();
+        else if (apiLabel) apiLabel.textContent = "paused";
+      });
+    }
+    pingApi();
+
+    const closeBtn = root.querySelector('[data-rr="close"]');
+    if (closeBtn) {
+      closeBtn.addEventListener("click", () => {
+        stopAuto();
+        if (opts.onClose) opts.onClose();
+      });
+    }
+
+    if (install) {
+      if (canReadCatalog()) {
+        install.hidden = true;
+      } else {
+        install.hidden = false;
+        install.innerHTML = `
+          <p><strong>This tab cannot read the live catalog.</strong> Rumble does not send CORS headers on <code>/browse/live</code>.</p>
+          <p>Drag <a data-rr="bookmark" href="#">Rank on Rumble</a> to your bookmarks bar, open a livestream, then click it — or load this folder as an unpacked extension.</p>`;
+      }
+    }
+
+    if (canReadCatalog()) renderMeta(null);
+    wireBookmarklet(root);
+    return { urlInput, runRank, root, install };
+  }
+
+  async function wireBookmarklet(root) {
+    const links = [...root.querySelectorAll("[data-rr=bookmark]")];
+    if (!links.length) return;
+    try {
+      const jsUrl = SCRIPT_URL || new URL("app.js", location.href).href;
+      const cssUrl = jsUrl.replace(/app\.js(?:\?.*)?$/, "app.css");
+      const [src, css] = await Promise.all([
+        fetch(jsUrl).then((r) => r.text()),
+        fetch(cssUrl).then((r) => r.text()),
+      ]);
+      const payload =
+        "(function(){if(!/(^|\\.)rumble\\.com$/i.test(location.hostname)){alert('Open a Rumble livestream, then click Rank on Rumble.');return;}" +
+        "window.RUMBLE_RANK_CSS=" +
+        JSON.stringify(css) +
+        ";" +
+        src +
+        "\nRumbleRank.mountOverlay();})();";
+      const href = "javascript:" + encodeURIComponent(payload);
+      for (const link of links) {
+        link.setAttribute("href", href);
+        link.addEventListener("click", (event) => {
+          if (link.protocol === "javascript:") event.preventDefault();
+        });
+      }
+    } catch {
+      for (const link of links) {
+        link.textContent = "Rank on Rumble (open via the extension first)";
+        link.removeAttribute("href");
+      }
+    }
+  }
+
+  function mountLanding() {
+    const mount = document.getElementById("rr-app") || document.body;
+    mount.innerHTML = uiTemplate(false);
+    const ui = bindUI(mount, {});
+    const params = new URLSearchParams(location.search);
+    if (params.get("url")) {
+      ui.urlInput.value = params.get("url");
+      ui.runRank(params.get("url"));
+    }
+    return ui;
+  }
+
+  function mountOverlay() {
+    const existing = document.getElementById("rr-host");
+    if (existing) {
+      existing.remove();
+      return existing;
+    }
+    const host = document.createElement("div");
+    host.id = "rr-host";
+    host.setAttribute("data-rumble-rank", "1");
+    const shadow = host.attachShadow({ mode: "open" });
+    const style = document.createElement("style");
+    style.textContent = global.RUMBLE_RANK_CSS || "";
+    const wrap = document.createElement("div");
+    wrap.innerHTML = uiTemplate(true);
+    shadow.appendChild(style);
+    shadow.appendChild(wrap);
+    document.documentElement.appendChild(host);
+    const ui = bindUI(wrap, { onClose: () => host.remove() });
+    const current = location.href.split("?")[0];
+    if (slugFromUrl(current) || EMBED_RE.test(current)) {
+      ui.urlInput.value = current;
+      ui.runRank(current);
+    }
+    return host;
+  }
+
+  function boot(opts) {
+    opts = opts || {};
+    if (opts.overlay || (onRumble() && !document.getElementById("rr-app"))) {
+      return mountOverlay();
+    }
+    return mountLanding();
+  }
+
+  global.RumbleRank = {
+    boot,
+    mountLanding,
+    mountOverlay,
+    rankUrl,
+    listLivestreams,
+    listCategoryLivestreams,
+    parseLiveCards,
+    parseCategoryGrid,
+    parseHumanNumber,
+    slugFromUrl,
+    parseStreamPage,
+    pickThumbnail,
+    categorySlugFromHref,
+    viewerHistogram,
+    audienceShare,
+    canReadCatalog,
+    onRumble,
+    asExtension,
+  };
+
+  if (typeof document !== "undefined") {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", () => {
+        if (document.getElementById("rr-app")) boot();
+      });
+    } else if (document.getElementById("rr-app")) {
+      boot();
+    } else if (onRumble()) {
+      boot({ overlay: true });
+    }
+  }
+})(typeof window !== "undefined" ? window : globalThis);

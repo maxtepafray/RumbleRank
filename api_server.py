@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Local Rumble Rank app + read-only JSON API.
+
+Serves the UI, proxies Rumble (no Chrome extension required), and stores
+snapshots for GET /api/latest and GET /api/stream.
+
+  GET  /                UI
+  GET  /proxy?url=      rumble.com fetch (localhost only)
+  GET  /api/health
+  GET  /api/latest
+  GET  /api/summary
+  GET  /api/stream      SSE
+  POST /api/ingest
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import ssl
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+HOST = "127.0.0.1"
+PORT = 8765
+ROOT = Path(__file__).resolve().parent
+STATIC_NAMES = {
+    "/": "index.html",
+    "/index.html": "index.html",
+    "/app.js": "app.js",
+    "/app.css": "app.css",
+}
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+_SSL = ssl.create_default_context()
+
+_lock = threading.Lock()
+_write_lock = threading.Lock()
+_latest: dict | None = None
+_updated_at: str | None = None
+_clients: list = []
+
+
+def _write_sse(handler: BaseHTTPRequestHandler, blob: bytes) -> None:
+    with _write_lock:
+        handler.wfile.write(blob)
+        handler.wfile.flush()
+
+
+def _allowed_rumble(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    return host == "rumble.com" or host.endswith(".rumble.com")
+
+
+def _proxy_fetch(url: str) -> tuple[int, str, bytes, str]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25, context=_SSL) as resp:
+            return resp.status, resp.geturl(), resp.read(), resp.headers.get_content_type()
+    except urllib.error.HTTPError as exc:
+        body = exc.read() if exc.fp else b""
+        ctype = "text/html; charset=utf-8"
+        if exc.headers:
+            ctype = exc.headers.get("Content-Type") or ctype
+        return exc.code, url, body, ctype
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _summary(payload: dict) -> dict:
+    cats = []
+    for c in payload.get("category_ranks") or []:
+        cats.append(
+            {
+                "label": c.get("label"),
+                "slug": c.get("slug"),
+                "rank": c.get("rank"),
+                "catalog_size": c.get("catalog_size"),
+                "estimated": c.get("estimated"),
+                "viewer_share": c.get("viewer_share"),
+                "likes": c.get("likes"),
+                "like_rank": c.get("like_rank"),
+                "like_catalog_size": c.get("like_catalog_size"),
+                "like_share": c.get("like_share"),
+            }
+        )
+    return {
+        "updated_at": _updated_at,
+        "stream": payload.get("stream"),
+        "watching": payload.get("watching"),
+        "viewers": payload.get("viewers"),
+        "rank": payload.get("rank"),
+        "catalog_size": payload.get("catalog_size"),
+        "estimated": payload.get("estimated"),
+        "viewer_share": payload.get("viewer_share"),
+        "category_ranks": cats,
+        "fetched_at": payload.get("fetched_at"),
+        "editor_picks": (
+            {
+                "listed": (payload.get("editor_picks") or {}).get("listed"),
+                "beaten": (payload.get("editor_picks") or {}).get("beaten"),
+                "others": (payload.get("editor_picks") or {}).get("others"),
+                "total_live": (payload.get("editor_picks") or {}).get("total_live"),
+            }
+            if payload.get("editor_picks")
+            else None
+        ),
+    }
+
+
+def _broadcast(payload: dict) -> None:
+    line = f"event: rank\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    blob = line.encode("utf-8")
+    dead = []
+    with _lock:
+        clients = list(_clients)
+    for handler in clients:
+        try:
+            _write_sse(handler, blob)
+        except OSError:
+            dead.append(handler)
+    if dead:
+        with _lock:
+            for handler in dead:
+                if handler in _clients:
+                    _clients.remove(handler)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "rumble-rank-api/0.1"
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        print(f"{self.client_address[0]}  {fmt % args}")
+
+    def _local(self) -> bool:
+        return self.client_address[0] in {"127.0.0.1", "::1"}
+
+    def _send(self, status: int, body: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, status: int, payload: object) -> None:
+        body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        self._send(status, body, "application/json; charset=utf-8")
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path == "/proxy":
+            return self._proxy(parsed)
+        if path in STATIC_NAMES:
+            return self._static(STATIC_NAMES[path])
+        if path == "/api/health":
+            with _lock:
+                has = _latest is not None
+                when = _updated_at
+            return self._json(200, {"ok": True, "has_snapshot": has, "updated_at": when})
+        if path == "/api/latest":
+            with _lock:
+                if _latest is None:
+                    return self._json(404, {"error": "no snapshot yet"})
+                return self._json(200, {"updated_at": _updated_at, **_latest})
+        if path == "/api/summary":
+            with _lock:
+                if _latest is None:
+                    return self._json(404, {"error": "no snapshot yet"})
+                return self._json(200, _summary(_latest))
+        if path == "/api/stream":
+            return self._sse()
+        self._json(404, {"error": "not found"})
+
+    def _static(self, name: str) -> None:
+        file_path = ROOT / name
+        if not file_path.is_file():
+            return self._json(404, {"error": f"missing {name}"})
+        data = file_path.read_bytes()
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        if name.endswith(".js"):
+            mime = "text/javascript; charset=utf-8"
+        elif name.endswith(".css"):
+            mime = "text/css; charset=utf-8"
+        elif name.endswith(".html"):
+            mime = "text/html; charset=utf-8"
+        self._send(200, data, mime)
+
+    def _proxy(self, parsed) -> None:
+        if not self._local():
+            return self._json(403, {"error": "proxy is localhost only"})
+        target = (parse_qs(parsed.query).get("url") or [""])[0]
+        if not _allowed_rumble(target):
+            return self._json(400, {"error": "url must be https://rumble.com/…"})
+        status, final, body, ctype = _proxy_fetch(target)
+        self.send_response(status)
+        self.send_header("Content-Type", ctype or "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("X-Final-Url", final)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self) -> None:  # noqa: N802
+        if urlparse(self.path).path != "/api/ingest":
+            return self._json(404, {"error": "not found"})
+        if not self._local():
+            return self._json(403, {"error": "ingest is localhost only"})
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > 20_000_000:
+            return self._json(400, {"error": "invalid body"})
+        raw = self.rfile.read(length)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except json.JSONDecodeError:
+            return self._json(400, {"error": "invalid json"})
+        if not isinstance(payload, dict):
+            return self._json(400, {"error": "expected an object"})
+        when = _now()
+        with _lock:
+            global _latest, _updated_at
+            _latest = payload
+            _updated_at = when
+        _broadcast({"updated_at": when, **payload})
+        self._json(200, {"ok": True, "updated_at": when})
+
+    def _sse(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        with _lock:
+            _clients.append(self)
+            snapshot = None
+            if _latest is not None:
+                snapshot = {"updated_at": _updated_at, **_latest}
+        try:
+            _write_sse(self, b": connected\n\n")
+            if snapshot:
+                line = f"event: rank\ndata: {json.dumps(snapshot, ensure_ascii=False)}\n\n"
+                _write_sse(self, line.encode("utf-8"))
+            while True:
+                time.sleep(15)
+                _write_sse(self, b": keepalive\n\n")
+        except OSError:
+            pass
+        finally:
+            with _lock:
+                if self in _clients:
+                    _clients.remove(self)
+
+
+def main() -> None:
+    httpd = ThreadingHTTPServer((HOST, PORT), Handler)
+    print(f"Rumble Rank  http://{HOST}:{PORT}")
+    print("  UI   /")
+    print("  API  /api/latest  /api/summary  /api/stream")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nbye")
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()

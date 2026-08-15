@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Rumble Rank",
+  "version": "0.8.0",
+  "description": "Rank a Rumble livestream among streams that are live right now.",
+  "action": {
+    "default_title": "Rumble Rank"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "host_permissions": [
+    "https://rumble.com/*",
+    "https://*.rumble.com/*",
+    "http://127.0.0.1:8765/*"
+  ]
+}
