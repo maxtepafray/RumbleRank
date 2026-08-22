@@ -100,6 +100,12 @@ rumble-rank [--host HOST] [--port PORT] [--no-browser] [--quiet] [--version]
 7. For categories, also ranks and charts **likes** (`rumble_votes`). The global `/browse/live` cards don't carry likes, so there is no global like rank.
 8. Compares viewers against live **Editor Picks** (`/editor-picks`): "better than X of Y live picks."
 
+Tick **Rank without Editor Picks** to drop Rumble's promoted streams from the
+comparison: every rank, count, percentile, share and chart is recomputed from the
+same scan without them, so you see where the stream sits among organic streams.
+The stream being ranked is never dropped, even when it is itself a pick, and the
+local JSON API keeps publishing the unfiltered ranks.
+
 If a stream is live but not yet listed, the rank is **estimated** — inserted by
 `watching_now` among the listed streams and shown as `~#N`. Refetch until Rumble
 lists it.

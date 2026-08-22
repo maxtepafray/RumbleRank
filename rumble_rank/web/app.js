@@ -932,6 +932,17 @@
       }
     }
 
+    emitProgress(p, { phase: "done", label: "Done", percent: 100 });
+    const payload = assemblePayload(details, watching, catalog, categoryLists, picks);
+    payload.fetched_at = Date.now() / 1000;
+    return payload;
+  }
+
+  /* Turn raw catalogs into the payload every renderer and the JSON API read.
+   * Split out of rankUrl so that a filtered view (see withoutEditorPicks) can
+   * rebuild every rank, share and chart from the same code rather than a
+   * second, drifting copy of the field list. */
+  function assemblePayload(details, watching, catalog, categoryLists, picks) {
     const global = summarizeRank(details, catalog, watching, "browse/live");
     const viewers = watching
       ? watching.num_watching_now
@@ -979,7 +990,6 @@
       });
     }
 
-    emitProgress(p, { phase: "done", label: "Done", percent: 100 });
     return {
       stream: details,
       watching,
@@ -998,8 +1008,78 @@
       category_ranks,
       viewer_share: viewerShare,
       editor_picks,
-      fetched_at: Date.now() / 1000,
     };
+  }
+
+  function pickKeys(data) {
+    const keys = new Set();
+    const list = (data.editor_picks && data.editor_picks.catalog) || [];
+    for (const card of list) {
+      if (card.video_id) keys.add(`v:${card.video_id}`);
+      if (card.slug) keys.add(`s:${card.slug}`);
+      if (card.channel_url) keys.add(`c:${card.channel_url.toLowerCase()}`);
+    }
+    return keys;
+  }
+
+  function isEditorPick(row, keys) {
+    if (!keys || !keys.size) return false;
+    if (row.video_id && keys.has(`v:${row.video_id}`)) return true;
+    if (row.slug && keys.has(`s:${row.slug}`)) return true;
+    if (row.channel_url && keys.has(`c:${row.channel_url.toLowerCase()}`)) return true;
+    return false;
+  }
+
+  function isSameStream(row, stream) {
+    if (!stream) return false;
+    if (stream.video_id && row.video_id === stream.video_id) return true;
+    if (stream.slug && row.slug === stream.slug) return true;
+    return false;
+  }
+
+  /* The "ignore Editor Picks" view. Every catalog is refiltered and the whole
+   * payload rebuilt through assemblePayload, so ranks, counts, percentiles,
+   * shares and charts all answer the same question: where would this stream
+   * sit if the promoted streams were not there?
+   *
+   * The ranked stream itself is never filtered out, even when it is a pick —
+   * dropping it would leave nothing to rank. Estimated ranks stay estimated:
+   * a stream Rumble has not listed yet was inserted into the catalog by viewer
+   * count, and re-summarizing would otherwise present that as a real listing. */
+  function withoutEditorPicks(data) {
+    const keys = pickKeys(data);
+    if (!keys.size) return data;
+    const keep = (row) => isSameStream(row, data.stream) || !isEditorPick(row, keys);
+    const categoryLists = (data.category_ranks || []).map((c) => ({
+      cat: { role: c.role, label: c.label, slug: c.slug },
+      cards: (c.catalog || []).filter(keep),
+    }));
+    const out = assemblePayload(
+      data.stream,
+      data.watching,
+      (data.catalog || []).filter(keep),
+      categoryLists,
+      []
+    );
+    out.fetched_at = data.fetched_at;
+    out.excludes_editor_picks = true;
+    out.editor_picks = null;
+    if (data.estimated) {
+      out.estimated = true;
+      out.rank_source = data.rank_source;
+      out.found_in_catalog = data.found_in_catalog;
+    }
+    for (const cat of out.category_ranks) {
+      const was = (data.category_ranks || []).find((c) => c.slug === cat.slug);
+      if (!was) continue;
+      if (was.estimated) {
+        cat.estimated = true;
+        cat.rank_source = was.rank_source;
+        cat.found_in_catalog = was.found_in_catalog;
+      }
+      if (was.like_estimated) cat.like_estimated = true;
+    }
+    return out;
   }
 
   function audienceShare(catalog, mine, field) {
@@ -1159,6 +1239,10 @@
             </select>
           </label>
           <label class="auto">
+            <input type="checkbox" data-rr="noPicks">
+            <span>Rank without Editor Picks</span>
+          </label>
+          <label class="auto">
             <input type="checkbox" data-rr="publish" checked>
             <span>Publish to local API</span>
             <span class="api-dot" data-rr="apiDot" title="Local API"></span>
@@ -1227,8 +1311,10 @@
     const autoBox = $("auto");
     const autoEvery = $("autoEvery");
     const publishBox = $("publish");
+    const noPicksBox = $("noPicks");
     const apiDot = $("apiDot");
     const apiLabel = $("apiLabel");
+    let rawPayload = null;
     let lastPayload = null;
     let showAll = false;
     let boardKey = "global";
@@ -1353,25 +1439,6 @@
         }
         stamp.textContent = parts.join(" · ");
       }
-    }
-
-    function pickKeys(data) {
-      const keys = new Set();
-      const list = (data.editor_picks && data.editor_picks.catalog) || [];
-      for (const card of list) {
-        if (card.video_id) keys.add(`v:${card.video_id}`);
-        if (card.slug) keys.add(`s:${card.slug}`);
-        if (card.channel_url) keys.add(`c:${card.channel_url.toLowerCase()}`);
-      }
-      return keys;
-    }
-
-    function isEditorPick(row, keys) {
-      if (!keys || !keys.size) return false;
-      if (row.video_id && keys.has(`v:${row.video_id}`)) return true;
-      if (row.slug && keys.has(`s:${row.slug}`)) return true;
-      if (row.channel_url && keys.has(`c:${row.channel_url.toLowerCase()}`)) return true;
-      return false;
     }
 
     function rowHtml(row, keys) {
@@ -1560,6 +1627,12 @@
       const note = $("estimate");
       if (!note) return;
       const bits = [];
+      if (data.excludes_editor_picks) {
+        const gone = (rawPayload && rawPayload.editor_picks && rawPayload.editor_picks.total_live) || 0;
+        bits.push(
+          `Editor Picks excluded — every rank, count and share below is computed without the ${fmt(gone)} promoted streams that are live.`
+        );
+      }
       if (data.estimated) {
         bits.push(
           `Not on /browse/live yet. Global rank ~#${data.rank} of ${fmt(data.catalog_size)} from ${fmt(data.viewers)} watching.`
@@ -1669,6 +1742,15 @@
       host.innerHTML = groups.join("");
     }
 
+    /* What the user is looking at: the scan as fetched, or the same scan with
+     * promoted streams filtered out and every number recomputed. rawPayload
+     * always holds the unfiltered scan, so the toggle re-renders without a
+     * refetch and the local API keeps publishing real ranks. */
+    function viewOf(data) {
+      if (!data) return data;
+      return noPicksBox && noPicksBox.checked ? withoutEditorPicks(data) : data;
+    }
+
     function renderResult(data, keepBoard) {
       lastPayload = data;
       resultEl.hidden = false;
@@ -1715,7 +1797,6 @@
       renderCharts(data);
       renderTabs(data);
       renderBoard(data);
-      publishSnapshot(data);
     }
 
     async function runRank(url, mode) {
@@ -1756,7 +1837,11 @@
          * or the same URL submitted again — keeps whichever board the user was
          * reading. Only a different stream sends them back to Global. */
         if (!sameStream) showAll = false;
-        renderResult(data, sameStream);
+        rawPayload = data;
+        renderResult(viewOf(data), sameStream);
+        /* The API always gets the unfiltered scan — the toggle is a way of
+         * looking at this rank, not a different rank to publish. */
+        publishSnapshot(data);
       } catch (err) {
         if (!quick) resultEl.hidden = true;
         showStatus(err.message || String(err));
@@ -1806,6 +1891,14 @@
       autoEvery.addEventListener("change", () => {
         storageSet("rr-auto-ms", autoEvery.value);
         if (autoBox && autoBox.checked) scheduleAuto();
+      });
+    }
+    if (noPicksBox) {
+      noPicksBox.checked = storageGet("rr-no-picks", "") === "1";
+      noPicksBox.addEventListener("change", () => {
+        storageSet("rr-no-picks", noPicksBox.checked ? "1" : "0");
+        /* Everything needed is already in rawPayload — recompute, never refetch. */
+        if (rawPayload) renderResult(viewOf(rawPayload), true);
       });
     }
     if (publishBox) {
@@ -1939,6 +2032,7 @@
     audienceShare,
     canReadCatalog,
     clearCache,
+    withoutEditorPicks,
     onRumble,
     asExtension,
   };
