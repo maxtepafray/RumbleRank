@@ -12,7 +12,7 @@ const src = fs.readFileSync(target, "utf8");
 const loc = { hostname: "127.0.0.1", protocol: "http:" };
 const g = { location: loc };
 new Function("window", "location", src)(g, loc);
-const { historySvg, historyModel, nearestIndex, axisTicks, elapsedLabel, availableMetrics } =
+const { historySvg, historyModel, nearestIndex, axisTicks, elapsedLabel, availableMetrics, logTicks, logBound } =
   g.RumbleRank;
 
 let fails = 0;
@@ -125,19 +125,39 @@ ok("legend says the shared side keeps separate scales", three.includes("each lin
 const mixed = historyModel(rich, ["v", "c", "r", "cr:news"]);
 ok("counts go left", mixed.lines.filter((l) => l.side === "left").map((l) => l.meta.key).join(",") === "v,c");
 ok("ranks go right", mixed.lines.filter((l) => l.side === "right").map((l) => l.meta.key).join(",") === "r,cr:news");
-ok("every drawn metric gets numbers", new Set(mixed.axisLabels.map((l) => l.color)).size === 4,
-   mixed.axisLabels.map((l) => l.text + l.color));
-ok("numbers carry their series' colour", mixed.axisLabels.every((l) => /^#[0-9a-f]{6}$/i.test(l.color)));
-ok("a metric sharing a side is not called solo", mixed.lines.every((l) => !l.solo));
+ok("every count gets its own coloured numbers",
+   new Set(mixed.axisLabels.filter((l) => l.side === "left").map((l) => l.color)).size === 2,
+   mixed.axisLabels.filter((l) => l.side === "left").map((l) => l.text + l.color));
+ok("count numbers carry their series' colour",
+   mixed.axisLabels.filter((l) => l.side === "left").every((l) => /^#[0-9a-f]{6}$/i.test(l.color)));
+/* Ranks read against one shared axis, so its numbers belong to no single
+ * series and are left uncoloured. */
+ok("the rank axis is shared, not per-series",
+   mixed.axisLabels.filter((l) => l.side === "right").every((l) => l.color === null),
+   mixed.axisLabels.filter((l) => l.side === "right"));
+ok("...and both rank series read off it",
+   mixed.lines.filter((l) => l.side === "right").every((l) => l.shared && l.y === mixed.lines.find((x) => x.side === "right").y));
+ok("a count sharing the left is not called solo",
+   mixed.lines.filter((l) => l.side === "left").every((l) => !l.solo));
 
 const soloBoth = historyModel(rich, ["v", "r"]);
 ok("one per side keeps the full labelled axes", soloBoth.lines.every((l) => l.solo));
 
 // A rank that never moved must not read as the best it could possibly be.
-const stuck = historyModel([{ t: T, r: 4 }, { t: T + 30, r: 4 }, { t: T + 60, r: 4 }], ["r"]);
-ok("a flat series is centred, not pinned", Math.abs(stuck.lines[0].y(4) - (stuck.pad.t + stuck.plotH / 2)) < 0.01,
-   stuck.lines[0].y(4));
-ok("...and still gets its number", stuck.axisLabels.map((l) => l.text).join(",") === "#4", stuck.axisLabels);
+// Anchored, it is simply drawn where #4 belongs on a #1-and-down axis.
+const stuckPoints = [{ t: T, r: 4 }, { t: T + 30, r: 4 }, { t: T + 60, r: 4 }];
+const stuck = historyModel(stuckPoints, ["r"]);
+ok("a flat rank is not pinned to the top", stuck.lines[0].y(4) > stuck.pad.t + 1, stuck.lines[0].y(4));
+ok("...and the axis still starts at #1", stuck.axisLabels[0].text === "#1", stuck.axisLabels.map((l) => l.text));
+
+// Unanchored there is no #1 to place it against, so centre it rather than
+// park it at an edge that would read as best or worst possible.
+const stuckFit = historyModel(stuckPoints, ["r"], null, { anchorTop: false });
+ok("unanchored, a flat rank is centred",
+   Math.abs(stuckFit.lines[0].y(4) - (stuckFit.pad.t + stuckFit.plotH / 2)) < 0.01,
+   stuckFit.lines[0].y(4));
+ok("...and still gets its number", stuckFit.axisLabels.map((l) => l.text).join(",") === "#4",
+   stuckFit.axisLabels);
 
 // Category ranks are named from the payload when it knows the label.
 const named = historySvg(rich, null, ["cr:news"], { news: "News" });
@@ -174,6 +194,89 @@ ok("a flat overlay does not divide by zero", !Number.isNaN(flatChat.lines[0].y(5
 ok("a chosen metric the series lacks is simply absent", flatChat.lines.length === 1,
    flatChat.lines.map((l) => l.meta.key));
 ok("an empty choice falls back to the default pair", historyModel(rich, []).lines.map((l) => l.meta.key).join(",") === "v,r");
+
+// --- crowded numbers get pushed apart and tethered ---------------------------
+
+const crowded = historyModel([{ t: T, v: 1800, c: 30 }, { t: T + 30, v: 1400, c: 12 }], ["v", "c"]);
+const moved = crowded.axisLabels.filter((l) => l.moved);
+ok("labels that would overlap are moved", moved.length === 2, crowded.axisLabels.map((l) => l.text + "@" + l.y.toFixed(0)));
+ok("...by enough to read them", crowded.axisLabels
+  .filter((l) => l.side === "left")
+  .sort((a, b) => a.y - b.y)
+  .every((l, i, all) => i === 0 || l.y - all[i - 1].y >= 11.9));
+ok("a moved label remembers the height it describes", moved.every((l) => Math.abs(l.y - l.at) > 1.5));
+ok("each moved label gets a leader line",
+   (historySvg([{ t: T, v: 1800, c: 30 }, { t: T + 30, v: 1400, c: 12 }], null, ["v", "c"]).match(/ha-leader/g) || []).length === 2);
+ok("a leader ends at the true height", (() => {
+  const svg = historySvg([{ t: T, v: 1800, c: 30 }, { t: T + 30, v: 1400, c: 12 }], null, ["v", "c"]);
+  const pts = svg.match(/class="ha-leader"[^>]*points="([^"]+)"/)[1].split(" ");
+  const label = crowded.axisLabels.find((l) => l.moved);
+  return Math.abs(Number(pts[2].split(",")[1]) - label.at) < 0.2;
+})());
+ok("nothing is tethered when nothing collides",
+   historyModel([{ t: T, v: 100 }, { t: T + 30, v: 200 }], ["v"]).axisLabels.every((l) => !l.moved));
+ok("pushed labels stay inside the chart", (() => {
+  const m = historyModel([{ t: T, v: 10, c: 10, e: 10, m: 10, l: 10 }, { t: T + 30, v: 11, c: 11, e: 11, m: 11, l: 11 }],
+    ["v", "c", "e", "m", "l"]);
+  return m.axisLabels.every((label) => label.y >= m.pad.t - 3 && label.y <= m.pad.t + m.plotH + 7);
+})());
+
+// --- rank on a log scale -----------------------------------------------------
+
+const climb = [{ t: T, r: 1 }, { t: T + 30, r: 2 }, { t: T + 60, r: 4 }, { t: T + 90, r: 41 }, { t: T + 120, r: 300 }];
+const climbModel = historyModel(climb, ["r"]);
+const logged = climbModel.lines[0];
+const depth = (r) => (logged.y(r) - climbModel.pad.t) / climbModel.plotH;
+
+ok("#1 sits at the very top", depth(1) === 0, depth(1));
+ok("every doubling drops the same distance",
+   Math.abs((depth(4) - depth(2)) - (depth(2) - depth(1))) < 0.001,
+   [depth(1), depth(2), depth(4)]);
+ok("the climb to #1 outweighs drift far down",
+   depth(2) - depth(1) > depth(300) - depth(200),
+   [depth(2) - depth(1), depth(300) - depth(200)]);
+ok("nothing escapes the plot", depth(1) >= 0 && depth(500) <= 1.0001, depth(500));
+ok("a rank below #1 cannot invert the scale", logged.y(0) === logged.y(1));
+
+const linear = historyModel(climb, ["r"], null, { logRank: false }).lines[0];
+const linDepth = (r) => (linear.y(r) - climbModel.pad.t) / climbModel.plotH;
+ok("linear can be switched back on", linDepth(2) < 0.01 && linDepth(300) > 0.99,
+   [linDepth(2), linDepth(300)]);
+
+const unanchored = historyModel([{ t: T, r: 40 }, { t: T + 30, r: 44 }], ["r"], null, { anchorTop: false });
+ok("unanchored fills the box with the range that happened",
+   unanchored.lines[0].y(40) === unanchored.pad.t, unanchored.lines[0].y(40));
+ok("anchored keeps #1 above a stream that never got near it",
+   historyModel([{ t: T, r: 40 }, { t: T + 30, r: 44 }], ["r"]).axisLabels[0].text === "#1");
+
+ok("log ticks are round numbers", logTicks(1, 500).every((v) => /^[125]0*$/.test(String(v))), logTicks(1, 500));
+ok("log ticks keep both ends", logTicks(1, 47)[0] === 1 && logTicks(1, 47).slice(-1)[0] === 47);
+ok("log bound rounds up to 1/2/5", [logBound(3), logBound(41), logBound(300), logBound(664)].join(",") === "5,50,500,1000",
+   [logBound(3), logBound(41), logBound(300), logBound(664)]);
+
+// Overlay ranks follow the same rule.
+const twoRanks = historyModel(
+  [{ t: T, r: 2, cr: { games: 1 } }, { t: T + 30, r: 64, cr: { games: 8 } }],
+  ["r", "cr:games"]
+);
+const overlay = twoRanks.lines[1];
+const oDepth = (v) => (overlay.y(v) - twoRanks.pad.t) / twoRanks.plotH;
+ok("a second rank line is logarithmic on the shared axis too",
+   Math.abs((oDepth(4) - oDepth(2)) - (oDepth(2) - oDepth(1))) < 0.001,
+   [oDepth(1), oDepth(2), oDepth(4)]);
+
+// --- counts, from zero or fitted --------------------------------------------
+
+const tight = [{ t: T, v: 1400 }, { t: T + 30, v: 1600 }, { t: T + 60, v: 1800 }];
+const zeroed = historyModel(tight, ["v"]).lines[0];
+const fitted = historyModel(tight, ["v"], null, { zeroBase: false }).lines[0];
+const spread = (line) => Math.abs(line.y(1400) - line.y(1800));
+ok("zero-based flattens a stream that never dips", spread(zeroed) < spread(fitted) / 2,
+   [spread(zeroed), spread(fitted)]);
+ok("fitted uses the whole box", spread(fitted) > historyModel(tight, ["v"]).plotH * 0.6, spread(fitted));
+ok("fitted still labels round numbers",
+   historyModel(tight, ["v"], null, { zeroBase: false }).axisLabels.every((l) => /^[\d,]+$/.test(l.text)),
+   historyModel(tight, ["v"], null, { zeroBase: false }).axisLabels.map((l) => l.text));
 
 // --- wall clock and stream runtime together ----------------------------------
 

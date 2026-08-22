@@ -1179,6 +1179,51 @@
     return out;
   }
 
+  /* Smallest 1/2/5 x 10^k at or above a value — a floor for a log axis that is
+   * a number a person would have picked. */
+  function logBound(value) {
+    if (!(value > 1)) return 1;
+    const mag = Math.pow(10, Math.floor(Math.log10(value)));
+    for (const step of [1, 2, 5, 10]) {
+      if (mag * step >= value) return mag * step;
+    }
+    return mag * 10;
+  }
+
+  /** 1, 2, 5, 10, 20, 50 … inside a log range, thinned to about five labels. */
+  function logTicks(top, bottom) {
+    const out = [];
+    for (let mag = 1; mag <= bottom; mag *= 10) {
+      for (const step of [1, 2, 5]) {
+        const value = mag * step;
+        if (value >= top && value <= bottom && out.indexOf(value) < 0) out.push(value);
+      }
+    }
+    if (out.indexOf(top) < 0) out.unshift(top);
+    if (out.indexOf(bottom) < 0) out.push(bottom);
+    if (out.length <= 5) return out;
+    /* Keep the ends and spread the rest evenly, rather than repeatedly cutting
+     * the middle out — that leaves #1 #2 #5 #200 #500 and a hole where most of
+     * the scale is. */
+    const keep = [];
+    for (let i = 0; i < 5; i++) {
+      keep.push(out[Math.round((i * (out.length - 1)) / 4)]);
+    }
+    return keep.filter((v, i) => keep.indexOf(v) === i);
+  }
+
+  /* How the two scales behave. Rank is logarithmic by default: the climb from
+   * #3 to #2 is a real change and the drift from #310 to #300 is not, and a
+   * linear axis says the opposite. */
+  const HISTORY_SCALE_DEFAULT = { logRank: true, anchorTop: true, zeroBase: true };
+  // Closest two axis numbers may sit before one gets moved and tethered.
+  const LABEL_MIN_GAP = 12;
+  const HISTORY_SCALE_TOGGLES = [
+    { key: "logRank", label: "Log rank scale" },
+    { key: "anchorTop", label: "Anchor #1 at top" },
+    { key: "zeroBase", label: "Counts from zero" },
+  ];
+
   /* Geometry for the timeline: the scales, the ticks, and the plot box. Shared
    * by the renderer and by the hover handler, which has to turn a cursor
    * position back into a sample — two copies of this arithmetic would drift.
@@ -1187,7 +1232,8 @@
    * down the left. A metric alone on its side gets a full labelled axis; when
    * several share one, each prints its own range in its own colour, because
    * viewers in the thousands and engagement near 2% have no common ruler. */
-  function historyModel(points, enabled, categoryLabels) {
+  function historyModel(points, enabled, categoryLabels, scales) {
+    const scale = Object.assign({}, HISTORY_SCALE_DEFAULT, scales || {});
     const W = 720;
     const H = 240;
     const pad = { t: 14, r: 62, b: 42, l: 62 };
@@ -1223,36 +1269,65 @@
     /* Its own range across the middle of the box. A series that never moved is
      * centred rather than pinned to an edge, where it would read as the best
      * or worst it could possibly be. */
+    /* A count sharing the left side: its own range across the middle of the
+     * box. A series that never moved is centred rather than pinned to an edge,
+     * where it would read as the most or least it could possibly be. */
     function banded(line) {
       const range = line.high - line.low;
       return (value) => {
         const share = range > 1e-9 ? (value - line.low) / range : 0.5;
-        const placed = line.meta.invert ? share : 1 - share;
-        return pad.t + plotH * 0.08 + placed * plotH * 0.84;
+        return pad.t + plotH * 0.08 + (1 - share) * plotH * 0.84;
       };
+    }
+
+    /* Ranks are all the same kind of number, so they share one scale and can be
+     * read against each other — #2 in a category really is above #41 globally.
+     * Counts are not: viewers and chatters on one ruler would flatten one of
+     * them, so they keep their own bands and their own coloured numbers. */
+    function rankScale(low, high) {
+      const top = scale.anchorTop ? 1 : Math.max(1, low);
+      const bottom = scale.logRank
+        ? Math.max(logBound(high), top * 2)
+        : Math.max(high, top + 1);
+      if (high === low && !scale.anchorTop) {
+        return { y: () => pad.t + plotH / 2, ticks: [low] };
+      }
+      const y = scale.logRank
+        ? (r) =>
+            pad.t +
+            (Math.log(Math.max(top, Math.max(1, r)) / top) / Math.log(bottom / top)) * plotH
+        : (r) => pad.t + ((Math.max(1, r) - top) / Math.max(1, bottom - top)) * plotH;
+      const ticks = scale.logRank
+        ? logTicks(top, bottom)
+        : Array.from(new Set([top, Math.round((top + bottom) / 2), bottom]));
+      return { y, ticks };
     }
 
     for (const side of ["left", "right"]) {
       const group = lines.filter((l) => l.side === side);
       if (!group.length) continue;
+
+      if (side === "right") {
+        const low = Math.min(...group.map((l) => l.low));
+        const high = Math.max(...group.map((l) => l.high));
+        const built = rankScale(low, high);
+        for (const line of group) {
+          line.y = built.y;
+          line.solo = group.length === 1;
+          line.shared = true;
+        }
+        for (const tick of built.ticks) {
+          /* One axis serving every rank line, so it belongs to none of them —
+           * left uncoloured on purpose. */
+          axisLabels.push({ side, y: built.y(tick), text: `#${fmt(tick)}`, color: null });
+        }
+        continue;
+      }
+
       if (group.length === 1) {
         const line = group[0];
         line.solo = true;
-        if (line.meta.invert) {
-          const flat = line.high === line.low;
-          const rSpan = Math.max(1, line.high - line.low);
-          line.y = flat
-            ? () => pad.t + plotH / 2
-            : (r) => pad.t + ((r - line.low) / rSpan) * plotH;
-          const ticks = flat
-            ? [line.low]
-            : Array.from(
-                new Set([line.low, Math.round((line.low + line.high) / 2), line.high])
-              );
-          for (const tick of ticks) {
-            axisLabels.push({ side, y: line.y(tick), text: `#${fmt(tick)}`, color: line.meta.color });
-          }
-        } else {
+        if (scale.zeroBase || line.high === line.low) {
           const ticks = axisTicks(line.high, 4);
           const top = ticks[ticks.length - 1] || 1;
           line.y = (v) => pad.t + plotH - (v / top) * plotH;
@@ -1265,32 +1340,68 @@
               color: line.meta.color,
             });
           }
+        } else {
+          /* Fitted to what actually happened: a stream sitting between 1,400
+           * and 1,800 viewers has no shape at all when the axis starts at 0. */
+          const step = niceStep((line.high - line.low) / 3);
+          const floorValue = Math.max(0, Math.floor(line.low / step) * step);
+          const ceilValue = Math.ceil(line.high / step) * step;
+          const range = Math.max(step, ceilValue - floorValue);
+          line.y = (v) => pad.t + plotH - ((v - floorValue) / range) * plotH;
+          const ticks = [];
+          for (let v = floorValue; v <= ceilValue + step / 2; v += step) ticks.push(v);
+          gridTicks = ticks.map((v) => ({ y: line.y(v), zero: v === 0 }));
+          for (const tick of ticks) {
+            axisLabels.push({
+              side,
+              y: line.y(tick),
+              text: line.meta.percent ? fmtShare(tick) : fmt(tick),
+              color: line.meta.color,
+            });
+          }
         }
       } else {
-        /* Stacked a little apart, or every series' top label would land on the
-         * same pixel as every other's. */
-        group.forEach((line, i) => {
+        /* Each label starts at the height it describes; the declutter pass
+         * below moves the ones that would overlap and tethers them back. */
+        group.forEach((line) => {
           line.solo = false;
           line.y = banded(line);
-          const offset = i * 12;
-          const topValue = line.meta.invert ? line.low : line.high;
-          const bottomValue = line.meta.invert ? line.high : line.low;
           axisLabels.push({
             side,
-            y: line.y(topValue) + offset,
-            text: formatMetric(line.meta, topValue),
+            y: line.y(line.high),
+            text: formatMetric(line.meta, line.high),
             color: line.meta.color,
           });
           if (line.high !== line.low) {
             axisLabels.push({
               side,
-              y: line.y(bottomValue) - offset,
-              text: formatMetric(line.meta, bottomValue),
+              y: line.y(line.low),
+              text: formatMetric(line.meta, line.low),
               color: line.meta.color,
             });
           }
         });
       }
+    }
+
+    /* Two numbers a few pixels apart are two numbers nobody can read. Push the
+     * crowded ones apart and remember where each one belongs, so the renderer
+     * can tether it back to its real height with a leader line. */
+    for (const side of ["left", "right"]) {
+      const group = axisLabels.filter((l) => l.side === side).sort((a, b) => a.y - b.y);
+      for (const label of group) label.at = label.y;
+      for (let i = 1; i < group.length; i++) {
+        const gap = group[i].y - group[i - 1].y;
+        if (gap < LABEL_MIN_GAP) group[i].y = group[i - 1].y + LABEL_MIN_GAP;
+      }
+      /* Pushing down can walk the last one off the bottom; walk them back up. */
+      const overflow = group.length
+        ? group[group.length - 1].y - (pad.t + plotH + 6)
+        : 0;
+      if (overflow > 0) {
+        for (const label of group) label.y = Math.max(pad.t - 2, label.y - overflow);
+      }
+      for (const label of group) label.moved = Math.abs(label.y - label.at) > 1.5;
     }
 
     return {
@@ -1331,8 +1442,8 @@
    * chart carries the numbers for the metrics drawn against it, in their own
    * colours. The guide and markers are drawn hidden — the hover handler moves
    * them. */
-  function historySvg(points, startedAt, enabled, categoryLabels) {
-    const m = historyModel(points, enabled, categoryLabels);
+  function historySvg(points, startedAt, enabled, categoryLabels, scales) {
+    const m = historyModel(points, enabled, categoryLabels, scales);
     const { pad, plotH, plotW, W, H } = m;
     const right = W - pad.r;
     const floor = pad.t + plotH;
@@ -1345,12 +1456,21 @@
       .join("");
 
     const axis = m.axisLabels
-      .map(
-        (label) =>
-          `<text class="ha ha-metric${label.side === "left" ? " ha-l" : ""}" style="fill:${label.color}" x="${
-            label.side === "left" ? pad.l - 6 : right + 6
-          }" y="${(label.y + 3.5).toFixed(1)}">${escapeHtml(label.text)}</text>`
-      )
+      .map((label) => {
+        const isLeft = label.side === "left";
+        const textX = isLeft ? pad.l - 10 : right + 10;
+        /* An elbow from the moved number back to the height it describes. */
+        const leader = label.moved
+          ? `<polyline class="ha-leader" ${label.color ? `style="stroke:${label.color}"` : ""} points="${
+              isLeft ? pad.l - 8 : right + 8
+            },${label.y.toFixed(1)} ${isLeft ? pad.l - 4 : right + 4},${label.y.toFixed(1)} ${
+              isLeft ? pad.l : right
+            },${label.at.toFixed(1)}"></polyline>`
+          : "";
+        return `${leader}<text class="ha ha-metric${isLeft ? " ha-l" : ""}" ${
+          label.color ? `style="fill:${label.color}"` : ""
+        } x="${textX}" y="${(label.y + 3.5).toFixed(1)}">${escapeHtml(label.text)}</text>`;
+      })
       .join("");
 
     /* Four time labels across the axis, on real sample times. Wall clock on
@@ -1417,7 +1537,7 @@
       .map(
         (line) =>
           `<span class="hkey"><span class="key" style="background:${line.meta.color}"></span>${escapeHtml(line.meta.label)}${
-            line.solo ? ` (${line.side}${line.meta.invert ? ", #1 at top" : ""})` : ""
+            line.shared ? " (right)" : line.solo ? " (left)" : ""
           }</span>`
       )
       .join("");
@@ -1426,7 +1546,11 @@
       ${grid}${timeAxis}${series}${axis}${hover}
     </svg>
     <div class="htip" hidden></div>
-    <p class="hlegend">${legend}${m.lines.some((l) => !l.solo) ? '<span class="hkey hnote">sharing a side — each line keeps its own scale</span>' : ""}</p>`;
+    <p class="hlegend">${legend}${
+      m.lines.some((l) => !l.solo && !l.shared)
+        ? '<span class="hkey hnote">sharing the left — each line keeps its own scale</span>'
+        : ""
+    }</p>`;
   }
 
   function clockAt(epoch, withSeconds) {
@@ -2313,6 +2437,22 @@
       return historyMetrics;
     }
 
+    function historyScales() {
+      const saved = storageGet("rr-history-scales", null);
+      if (saved == null) return Object.assign({}, HISTORY_SCALE_DEFAULT);
+      const on = saved.split(",").filter(Boolean);
+      const out = {};
+      for (const toggle of HISTORY_SCALE_TOGGLES) out[toggle.key] = on.indexOf(toggle.key) >= 0;
+      return out;
+    }
+
+    function setScales(scales) {
+      storageSet(
+        "rr-history-scales",
+        HISTORY_SCALE_TOGGLES.filter((t) => scales[t.key]).map((t) => t.key).join(",")
+      );
+    }
+
     function setMetrics(keys) {
       historyMetrics = keys;
       storageSet("rr-history-metrics", keys.join(","));
@@ -2336,39 +2476,68 @@
        * cursor that is in the middle of using them. */
       const signature = available.map((meta) => meta.key).join(",");
       if (host.dataset.keys === signature) {
-        host.querySelectorAll("input[type=checkbox]").forEach((box) => {
+        /* Metric boxes only. The scale toggles carry no metric key, so syncing
+         * them against the metric list would switch all three off on every
+         * redraw — including the 30s poll. */
+        host.querySelectorAll("input[type=checkbox]:not([data-scale])").forEach((box) => {
           box.checked = on.indexOf(box.value) >= 0;
+        });
+        const current = historyScales();
+        host.querySelectorAll("input[data-scale]").forEach((box) => {
+          box.checked = !!current[box.getAttribute("data-scale")];
         });
         return;
       }
       host.dataset.keys = signature;
-      host.innerHTML = available
+      const scales = historyScales();
+      host.innerHTML =
+        available
         .map(
           (meta) =>
             `<label class="metric-item"><input type="checkbox" value="${escapeHtml(meta.key)}"${
               on.indexOf(meta.key) >= 0 ? " checked" : ""
             }><span class="key" style="background:${meta.color}"></span>${escapeHtml(meta.label)}</label>`
         )
-        .join("");
-      host.querySelectorAll("input[type=checkbox]").forEach((box) => {
+          .join("") +
+        `<p class="metric-heading">Scales</p>` +
+        HISTORY_SCALE_TOGGLES.map(
+          (toggle) =>
+            `<label class="metric-item"><input type="checkbox" data-scale="${toggle.key}"${
+              scales[toggle.key] ? " checked" : ""
+            }><span>${escapeHtml(toggle.label)}</span></label>`
+        ).join("");
+      host.querySelectorAll("input[data-scale]").forEach((box) => {
         box.addEventListener("change", () => {
-          const keys = [...host.querySelectorAll("input:checked")].map((b) => b.value);
+          const next = {};
+          host.querySelectorAll("input[data-scale]").forEach((b) => {
+            next[b.getAttribute("data-scale")] = b.checked;
+          });
+          setScales(next);
+          redrawHistory();
+        });
+      });
+      host.querySelectorAll("input[type=checkbox]:not([data-scale])").forEach((box) => {
+        box.addEventListener("change", () => {
+          const keys = [...host.querySelectorAll("input[type=checkbox]:not([data-scale]):checked")].map(
+            (b) => b.value
+          );
           /* Never leave an empty chart — the last line stays lit. */
           if (!keys.length) {
             box.checked = true;
             return;
           }
           setMetrics(keys);
-          readingHistory = false;
-          if (pendingHistory) {
-            const held = pendingHistory;
-            pendingHistory = null;
-            renderHistory(held);
-          } else if (lastHistory) {
-            renderHistory(lastHistory);
-          }
+          redrawHistory();
         });
       });
+    }
+
+    /* Redraw from the series in hand — a scale or metric change needs no fetch. */
+    function redrawHistory() {
+      readingHistory = false;
+      const held = pendingHistory || lastHistory;
+      pendingHistory = null;
+      if (held) renderHistory(held);
     }
 
     /* The server reports when the stream went live; a rank we already hold
@@ -2438,7 +2607,13 @@
       }
       const startedAt = historyStart(series);
       renderMetricPicker(points);
-      chart.innerHTML = historySvg(points, startedAt, enabledMetrics(), categoryLabels());
+      chart.innerHTML = historySvg(
+        points,
+        startedAt,
+        enabledMetrics(),
+        categoryLabels(),
+        historyScales()
+      );
       wireHistoryHover(chart, points, startedAt);
       const viewers = points.filter((p) => p.v != null);
       const ranks = points.filter((p) => p.r != null);
@@ -2469,7 +2644,7 @@
       const svg = chart.querySelector(".hchart");
       const tip = chart.querySelector(".htip");
       if (!svg || !tip || points.length < 2) return;
-      const model = historyModel(points, enabledMetrics(), categoryLabels());
+      const model = historyModel(points, enabledMetrics(), categoryLabels(), historyScales());
       const guide = svg.querySelector(".hguide");
       const marks = [...svg.querySelectorAll(".hmark")];
 
@@ -2908,6 +3083,8 @@
     historySvg,
     historyModel,
     availableMetrics,
+    logTicks,
+    logBound,
     nearestIndex,
     axisTicks,
     elapsedLabel,

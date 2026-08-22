@@ -242,10 +242,22 @@ labels its time axis both ways, and the tooltip says "6:22:30 PM · 2h 15m in".
 **Metrics ▾** picks what the chart draws — watching, global rank, chatters,
 engagement, messages per minute, likes, and a line per category rank. Only
 metrics the timeline actually carries are offered, and the choice is remembered.
-Metrics of a kind share a side: ranks read down the right, counts and rates down
-the left, each in its own colour. A metric alone on its side gets a full
-labelled axis; when several share one, each still prints its own high and low,
-because viewers in the thousands and engagement near 2% have no common ruler.
+Metrics of a kind share a side. Ranks read down the right against **one shared
+logarithmic scale anchored at #1**, so they can be compared with each other and
+so the climb from #3 to #2 — a real change — outweighs drift from #310 to #300,
+which a linear axis gets backwards. Counts and rates read down the left, each in
+its own colour and its own scale, because viewers in the thousands and
+engagement near 2% have no common ruler. Numbers that would collide are nudged
+apart and tethered back to the height they describe with a leader line.
+
+Three toggles under **Scales**:
+
+| Toggle | On (default) | Off |
+| --- | --- | --- |
+| Log rank scale | positions compress as they get worse | every place is the same distance |
+| Anchor #1 at top | the axis always runs from #1 | fits the range the stream occupied |
+| Counts from zero | axes start at 0 | fits the range, so a steady stream still shows shape |
+
 Hover for exact values — every drawn metric gets a marker and a row in the
 tooltip, and a sparsely-sampled one says when it was last measured.
 
