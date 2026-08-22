@@ -1580,9 +1580,12 @@
       if (lastPayload) renderMeta(lastPayload.catalog_size, lastPayload.fetched_at);
     }
 
-    function showStatus(msg) {
+    /* kind "note" for something worth saying that is not a failure — the
+     * default styling is an error box. */
+    function showStatus(msg, kind) {
       statusEl.hidden = !msg;
       statusEl.textContent = msg || "";
+      statusEl.classList.toggle("note", kind === "note");
     }
 
     function setProgress(info) {
@@ -1825,7 +1828,9 @@
               b.rank
                 ? b.estimated
                   ? `of ${fmt(b.of)} live · not on the list yet`
-                  : `of ${fmt(b.of)} live · top ${b.top}%`
+                  : /* A restored snapshot may predate a field, so never
+                     * interpolate a percentage that is not there. */
+                    `of ${fmt(b.of)} live${b.top != null ? ` · top ${b.top}%` : ""}`
                 : b.better != null
                   ? `of ${fmt(b.betterOf)} live Editor Picks`
                   : "not listed"
@@ -2351,6 +2356,56 @@
       renderBoard(data);
     }
 
+    /* Pick the last ranked stream back up on a page refresh.
+     *
+     * Full only: the snapshot lives in the local server, and Lite has none to
+     * ask. The rank is restored exactly as it was measured rather than
+     * recomputed — a fresh rank means walking the whole live catalog, which is
+     * not something a page load should start on its own — so the notice says
+     * when it was taken. Viewers come from the liveness check we are making
+     * anyway, so the headline number is current even though the rank is not.
+     *
+     * A stream that has since ended is not resumed: its rank is a historical
+     * curiosity, and silently restoring it would look like it was still live. */
+    async function resumeLast() {
+      if (!isFull() || lastPayload || ranking) return null;
+      let payload = null;
+      try {
+        const res = await fetch(`${localApiBase()}/api/latest`);
+        if (!res.ok) return null;
+        payload = await res.json();
+      } catch {
+        return null;
+      }
+      const stream = payload && payload.stream;
+      if (!stream || !stream.video_id) return null;
+
+      let live = null;
+      try {
+        live = await watchingNow(stream.video_id);
+      } catch {
+        return null;
+      }
+      if (!live || !live.is_live) return null;
+
+      payload.watching = live;
+      payload.viewers = live.num_watching_now;
+      if (urlInput && !urlInput.value.trim()) urlInput.value = stream.url || "";
+      rawPayload = payload;
+      renderResult(viewOf(payload), false);
+      renderRangeButtons();
+      startChatPolling();
+      startHistoryPolling();
+      if (refetch) refetch.disabled = false;
+      const when = payload.fetched_at ? clockAt(payload.fetched_at, true) : "earlier";
+      showStatus(
+        `Picked up where you left off — ${stream.title || stream.slug}. Viewers are live; the rank was measured at ${when}, so Refetch for a fresh one.`,
+        "note"
+      );
+      scheduleAuto();
+      return payload;
+    }
+
     async function runRank(url, mode) {
       mode = mode || "full";
       const quick = mode === "quick";
@@ -2487,7 +2542,7 @@
 
     if (canReadCatalog()) renderMeta(null);
     wireBookmarklet(root);
-    return { urlInput, runRank, root, install };
+    return { urlInput, runRank, resumeLast, root, install };
   }
 
   async function wireBookmarklet(root) {
@@ -2530,6 +2585,9 @@
     if (params.get("url")) {
       ui.urlInput.value = params.get("url");
       ui.runRank(params.get("url"));
+    } else if (params.get("resume") !== "0") {
+      /* ?resume=0 for anyone who wants a blank page back. */
+      ui.resumeLast();
     }
     return ui;
   }

@@ -249,6 +249,12 @@ button.ghost:hover:not(:disabled) {
   color: #ffb199;
 }
 
+/* Not every status is a failure — a resumed stream is just news. */
+.status.note {
+  background: #1e2714;
+  color: var(--accent);
+}
+
 .result { margin-top: 28px; }
 
 .hero {

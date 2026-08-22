@@ -167,6 +167,16 @@ curl -sN http://127.0.0.1:8765/api/stream
 `/api/latest` and `/api/summary` return `404` until you have ranked something at
 least once. Turn on **Auto-refresh** in the UI to keep the snapshot warm.
 
+### Refreshing the page
+
+Full picks the last ranked stream back up on a page load, so a refresh — or
+reopening the tab after a reboot — does not start from a blank box. The stream
+has to still be live: one that has ended is left alone rather than shown as
+though it were still running. The rank is restored exactly as it was measured
+(a fresh one means walking the whole live catalog, which is not something a page
+load should start on its own) while the viewer count comes back live, and the
+notice says when the rank was taken. Append `?resume=0` for a blank page.
+
 ### Which build am I running?
 
 ```bash
