@@ -1865,12 +1865,7 @@
       const mins = Math.round((stats.window_seconds || 300) / 60);
       const items = [
         [`Active chatters · ${mins} min`, fmt(stats.active_chatters)],
-        [
-          "Chatters / 1k viewers",
-          stats.chatters_per_1k_viewers == null
-            ? "—"
-            : String(stats.chatters_per_1k_viewers),
-        ],
+        ["Chat engagement", fmtShare(stats.engagement_percent)],
         ["Messages / min", String(stats.messages_per_minute ?? 0)],
         [
           "Chatters this session",

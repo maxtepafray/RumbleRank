@@ -32,7 +32,7 @@ page is *allowed* to do without a server behind it.
 | Cached scans across reloads | ✅ | ✅ |
 | Reads Rumble directly (no proxy) | ✅ | — |
 | Local JSON API + SSE for OBS | with Full running | ✅ |
-| **Chat activity** — active chatters, rate | — | ✅ |
+| **Chat activity** — active chatters, engagement | — | ✅ |
 | To install | load unpacked / drag a bookmarklet | download a build |
 
 Chat is the one hard split: Rumble's chat feed answers 403 to any browser
@@ -126,8 +126,8 @@ rumble-rank [--host HOST] [--port PORT] [--no-browser] [--quiet] [--version]
 7. For categories, also ranks and charts **likes** (`rumble_votes`). The global `/browse/live` cards don't carry likes, so there is no global like rank.
 8. Compares viewers against live **Editor Picks** (`/editor-picks`): "better than X of Y live picks."
 9. Measures **chat activity** for the tracked stream: distinct people posting in a
-   rolling 5-minute window, chatters per 1,000 viewers, messages per minute, and
-   session totals.
+   rolling 5-minute window, chat engagement (that window's chatters as a percent
+   of viewers), messages per minute, and session totals.
 
 Tick **Rank without Editor Picks** to drop Rumble's promoted streams from the
 comparison: every rank, count, percentile, share and chart is recomputed from the
@@ -192,7 +192,7 @@ curl -s http://127.0.0.1:8765/api/chat
 ```
 
 ```json
-{ "active_chatters": 53, "chatters_per_1k_viewers": 29.8,
+{ "active_chatters": 53, "engagement_percent": 2.98,
   "messages_per_minute": 58.9, "session_chatters": 53, "warming_up": false }
 ```
 

@@ -268,13 +268,16 @@ class ChatWatcher(threading.Thread):
         per_minute = round(len(events) * 60.0 / span, 2)
 
         active = len(chatters)
-        per_1k = None
+        # Chat engagement: what share of the audience is actually talking.
+        # None rather than 0 when the viewer count is unknown — no viewers to
+        # divide by is a different thing from nobody talking.
+        engagement = None
         try:
             count = int(viewers)
         except (TypeError, ValueError):
             count = 0
         if count > 0:
-            per_1k = round(active * 1000.0 / count, 1)
+            engagement = round(active * 100.0 / count, 2)
 
         return {
             "chat_id": self.chat_id,
@@ -284,7 +287,7 @@ class ChatWatcher(threading.Thread):
             "active_chatters": active,
             "messages_in_window": len(events),
             "messages_per_minute": per_minute,
-            "chatters_per_1k_viewers": per_1k,
+            "engagement_percent": engagement,
             "session_chatters": session_chatters,
             "session_messages": session_messages,
             "known_usernames": names,

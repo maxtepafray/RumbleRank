@@ -105,9 +105,10 @@ ok("distinct chatters, not messages", st["active_chatters"] == 3, st["active_cha
 ok("messages counted", st["messages_in_window"] == 4, st["messages_in_window"])
 ok("session totals", (st["session_chatters"], st["session_messages"]) == (3, 4), st)
 ok("usernames captured", st["known_usernames"] == 2, st["known_usernames"])
-ok("per-1k viewers", st["chatters_per_1k_viewers"] == 3.0, st["chatters_per_1k_viewers"])
-ok("no viewers -> no rate", w.stats(viewers=0)["chatters_per_1k_viewers"] is None)
-ok("junk viewers -> no rate", w.stats(viewers="many")["chatters_per_1k_viewers"] is None)
+# 3 chatters of 1000 watching = 0.3% of the audience talking
+ok("engagement percent", st["engagement_percent"] == 0.3, st["engagement_percent"])
+ok("no viewers -> no rate", w.stats(viewers=0)["engagement_percent"] is None)
+ok("junk viewers -> no rate", w.stats(viewers="many")["engagement_percent"] is None)
 ok("last message tracked", st["last_message_at"] == iso(NOW - 5), st["last_message_at"])
 
 # messages/min is over the span actually covered (60s of backlog), not the window
@@ -162,7 +163,7 @@ drain(w, sse(init([])))
 st = w.stats(viewers=500)
 ok("empty chat reports zeros", (st["active_chatters"], st["messages_in_window"]) == (0, 0), st)
 ok("empty chat rate is zero", st["messages_per_minute"] == 0.0, st["messages_per_minute"])
-ok("empty chat per-1k is zero", st["chatters_per_1k_viewers"] == 0.0, st["chatters_per_1k_viewers"])
+ok("empty chat engagement is zero", st["engagement_percent"] == 0.0, st["engagement_percent"])
 
 # --- memory ceilings --------------------------------------------------------
 
