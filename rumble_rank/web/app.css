@@ -746,9 +746,67 @@ footer code { color: var(--ink); }
 
 .history-controls {
   display: flex;
-  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   flex-wrap: wrap;
   margin: 10px 0;
+}
+
+.history-ranges {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.metric-picker { position: relative; }
+
+.metric-picker summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 4px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 12px;
+  user-select: none;
+}
+
+.metric-picker summary::-webkit-details-marker { display: none; }
+.metric-picker summary::after { content: " ▾"; }
+.metric-picker[open] summary { color: var(--ink); border-color: var(--accent); }
+
+.metric-list {
+  position: absolute;
+  right: 0;
+  z-index: 3;
+  margin-top: 6px;
+  padding: 8px;
+  min-width: 190px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+
+.metric-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.metric-item:hover { background: var(--card); }
+.metric-item .key { width: 12px; height: 3px; border-radius: 2px; }
+
+/* The form's inputs are told to fill their row; a checkbox in a menu is not. */
+.metric-item input {
+  flex: 0 0 auto;
+  margin: 0;
+  accent-color: var(--accent);
 }
 
 .history-chart {
@@ -777,10 +835,10 @@ footer code { color: var(--ink); }
 .hchart .hmark-r { fill: #7cc4ff; }
 /* SVG has no hidden attribute of its own — CSS has to honour it. */
 .hchart [hidden] { display: none; }
-.hchart .hv-fill { fill: var(--accent); opacity: 0.14; }
-.hchart .hv-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; }
-.hchart .hr-line { fill: none; stroke: #7cc4ff; stroke-width: 1.5; stroke-dasharray: 4 3; }
-.hchart .hr-dot { fill: #7cc4ff; }
+.hchart .hv-fill { opacity: 0.14; }
+.hchart .hs-line { fill: none; stroke-width: 2; stroke-linejoin: round; }
+.hchart .hs-line.hs-sparse { stroke-width: 1.5; stroke-dasharray: 4 3; }
+.hchart .hs-line.hs-overlay { stroke-width: 1.5; opacity: 0.85; }
 .hchart .hv-hit { fill: transparent; }
 .hchart .ha { fill: var(--muted); font-size: 11px; }
 .hchart .ha-r { fill: #7cc4ff; }
@@ -803,8 +861,18 @@ footer code { color: var(--ink); }
   display: inline-block;
 }
 
-.hlegend .key.hv { background: var(--accent); }
-.hlegend .key.hr { background: #7cc4ff; margin-left: 12px; }
+.hlegend {
+  flex-wrap: wrap;
+}
+
+.hkey {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 14px;
+}
+
+.hkey.hnote { color: var(--muted); opacity: 0.8; font-style: italic; }
 
 .htip {
   position: absolute;

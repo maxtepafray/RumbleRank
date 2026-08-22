@@ -12,7 +12,8 @@ const src = fs.readFileSync(target, "utf8");
 const loc = { hostname: "127.0.0.1", protocol: "http:" };
 const g = { location: loc };
 new Function("window", "location", src)(g, loc);
-const { historySvg, historyModel, nearestIndex, axisTicks, elapsedLabel } = g.RumbleRank;
+const { historySvg, historyModel, nearestIndex, axisTicks, elapsedLabel, availableMetrics } =
+  g.RumbleRank;
 
 let fails = 0;
 const ok = (name, cond, extra) => {
@@ -32,10 +33,10 @@ const real = [
 
 const svg = historySvg(real);
 ok("renders an svg", svg.includes("<svg") && svg.includes(`viewBox="0 0 ${historyModel(real).W} ${historyModel(real).H}"`), svg.slice(0, 80));
-ok("draws the viewer line", (svg.match(/hv-line/g) || []).length === 1);
+ok("draws the viewer line", (svg.match(/hs-line/g) || []).length === 2, svg.match(/hs-line/g));
 ok("fills under it", svg.includes("hv-fill"));
-ok("marks each rank point", (svg.match(/hr-dot/g) || []).length === 2, svg.match(/hr-dot/g));
-ok("joins the rank points", svg.includes("hr-line"));
+ok("marks each rank point", (svg.match(/hs-dot/g) || []).length === 2, svg.match(/hs-dot/g));
+ok("draws the sparse rank series dashed", svg.includes("hs-sparse"));
 ok("one hover catcher over the plot", (svg.match(/hcatch/g) || []).length === 1);
 ok("a guide and two markers to move", svg.includes("hguide") && svg.includes("hmark-v") && svg.includes("hmark-r"));
 ok("no native title tooltips left to double up", !svg.includes("<title>"));
@@ -52,11 +53,16 @@ ok("the ceiling is a gridline, so the line never touches the top", historyModel(
 ok("no NaN coordinates", !/NaN/.test(svg));
 
 // x positions must be monotonic across the viewer line
-const pts = svg.match(/class="hv-line" points="([^"]+)"/)[1].split(" ").map((p) => Number(p.split(",")[0]));
+const pts = svg
+  .match(/class="hs-line" style="stroke:#c6f04d" points="([^"]+)"/)[1]
+  .split(" ")
+  .map((p) => Number(p.split(",")[0]));
 ok("time runs left to right", pts.every((x, i) => i === 0 || x >= pts[i - 1]), pts);
 
 // rank is inverted: #1 must sit higher (smaller y) than #2
-const dots = [...svg.matchAll(/hr-dot" cx="([\d.]+)" cy="([\d.]+)"/g)].map((m) => Number(m[2]));
+const dots = [...svg.matchAll(/hs-dot" style="fill:#7cc4ff" cx="([\d.]+)" cy="([\d.]+)"/g)].map(
+  (m) => Number(m[2])
+);
 ok("#1 is drawn above #2", dots[0] < dots[1], dots);
 
 // --- degenerate inputs ------------------------------------------------------
@@ -71,13 +77,13 @@ const noRank = historySvg([
   { t: T, v: 5 },
   { t: T + 30, v: 9 },
 ]);
-ok("a series with no rank still draws", noRank.includes("hv-line") && !noRank.includes("hr-dot"));
+ok("a series with no rank still draws", noRank.includes("hs-line") && !noRank.includes("hs-dot"));
 
 const oneRank = historySvg([
   { t: T, v: 5, r: 3 },
   { t: T + 30, v: 9 },
 ]);
-ok("a single rank point draws a dot but no line", oneRank.includes("hr-dot") && !oneRank.includes("hr-line"));
+ok("a single rank point draws a dot but no line", oneRank.includes("hs-dot") && (oneRank.match(/hs-line/g) || []).length === 1);
 
 const sameTime = historySvg([
   { t: T, v: 5 },
@@ -90,7 +96,49 @@ const gappy = historySvg([
   { t: T + 30, c: 3 },
   { t: T + 60, v: 12 },
 ]);
-ok("points missing viewers are skipped, not zeroed", !/NaN/.test(gappy) && gappy.includes("hr-dot"));
+ok("points missing viewers are skipped, not zeroed", !/NaN/.test(gappy) && gappy.includes("hs-dot"));
+
+// --- choosing what is drawn --------------------------------------------------
+
+const rich = [
+  { t: T, v: 1780, r: 1, n: 1200, c: 30, e: 1.69, m: 15.2, l: 40, cr: { news: 2 } },
+  { t: T + 30, v: 1774, c: 33, e: 1.86, m: 15.8 },
+  { t: T + 60, v: 1802, c: 35, e: 1.94, m: 16.1 },
+  { t: T + 90, v: 1790, r: 2, n: 1205, c: 31, e: 1.73, m: 14.9, l: 41, cr: { news: 3 } },
+];
+
+const keys = availableMetrics(rich).map((m) => m.key);
+ok("offers every metric the series carries", keys.join(",") === "v,r,c,e,m,l,cr:news", keys);
+ok("offers nothing the series lacks", availableMetrics([{ t: T, v: 1 }]).map((m) => m.key).join(",") === "v");
+
+const three = historySvg(rich, null, ["v", "c", "e"]);
+ok("draws one line per chosen metric", (three.match(/hs-line/g) || []).length === 3, three.match(/hs-line/g));
+ok("leaves out what was not chosen", !three.includes("#7cc4ff"), "rank colour present");
+ok("legend names the chosen metrics", three.includes("Chatters") && three.includes("Engagement"));
+ok("legend warns that overlays have their own scale", three.includes("scaled to their own range"));
+ok("overlays stay inside the plot", (() => {
+  const m = historyModel(rich, ["v", "c", "e"]);
+  const line = m.lines.find((l) => l.meta.key === "e");
+  return line.pts.every((p) => {
+    const y = line.y(p.value);
+    return y >= m.pad.t && y <= m.pad.t + m.plotH;
+  });
+})());
+
+const chatOnly = historyModel(rich, ["c"]);
+ok("a lone metric claims the left axis", chatOnly.leftMeta && chatOnly.leftMeta.key === "c", chatOnly.leftMeta);
+ok("...and gets labelled gridlines", historySvg(rich, null, ["c"]).includes("ha-l"));
+ok("no rank chosen means no rank axis", !historySvg(rich, null, ["c"]).includes("ha-r"));
+
+const catOnly = historyModel(rich, ["cr:news"]);
+ok("a category rank is invertible like the global one", catOnly.lines[0].meta.invert === true);
+ok("category ranks draw", historySvg(rich, null, ["cr:news"]).includes("hs-dot"));
+
+const flatChat = historyModel([{ t: T, c: 5 }, { t: T + 30, c: 5 }], ["c", "m"]);
+ok("a flat overlay does not divide by zero", !Number.isNaN(flatChat.lines[0].y(5)));
+ok("a chosen metric the series lacks is simply absent", flatChat.lines.length === 1,
+   flatChat.lines.map((l) => l.meta.key));
+ok("an empty choice falls back to the default pair", historyModel(rich, []).lines.map((l) => l.meta.key).join(",") === "v,r");
 
 // --- wall clock and stream runtime together ----------------------------------
 

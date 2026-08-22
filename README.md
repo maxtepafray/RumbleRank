@@ -239,6 +239,14 @@ curl -s "http://127.0.0.1:8765/api/history?minutes=60&points=400"
 point can be read as a wall-clock time *and* as a position in the run. The chart
 labels its time axis both ways, and the tooltip says "6:22:30 PM · 2h 15m in".
 
+**Metrics ▾** picks what the chart draws — watching, global rank, chatters,
+engagement, messages per minute, likes, and a line per category rank. Only
+metrics the timeline actually carries are offered, and the choice is remembered.
+Watching and rank own the two labelled scales; anything else is drawn against
+its own range, since viewers in the thousands and engagement near 2% cannot
+share a ruler. Hover for exact values — the tooltip lists every drawn metric,
+and says when a sparsely-sampled one was last measured.
+
 Two cadences, because the two numbers cost very different amounts. Viewers (`v`)
 and chat (`c`, `e`, `m`) are cheap, so a sampler takes them every 30 seconds
 whether or not a browser is open — leave the app running and the curve keeps

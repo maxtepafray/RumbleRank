@@ -1123,10 +1123,65 @@
     return ticks;
   }
 
+  /* Everything the timeline can draw. `axis` claims one of the two labelled
+   * scales; anything else is drawn normalised against its own range, because
+   * viewers in the thousands, engagement near 2% and a rank counting down to 1
+   * cannot share a ruler. Exact values live in the tooltip and legend. */
+  const HISTORY_METRICS = [
+    { key: "v", label: "Watching", color: "#c6f04d", axis: "left", fill: true },
+    { key: "r", label: "Global rank", color: "#7cc4ff", axis: "right", invert: true },
+    { key: "c", label: "Chatters", color: "#f5a97f" },
+    { key: "e", label: "Engagement", color: "#c6a0f6", percent: true },
+    { key: "m", label: "Messages / min", color: "#8bd5ca" },
+    { key: "l", label: "Likes", color: "#eed49f" },
+  ];
+  /* Deliberately far from the fixed metric colours above: a category rank next
+   * to Chatters was two shades of the same salmon. */
+  const CATEGORY_COLORS = ["#ff5d6e", "#a6da95", "#91d7e3", "#f5bde6"];
+  const HISTORY_DEFAULT = ["v", "r"];
+
+  function metricValue(point, key) {
+    if (key.indexOf("cr:") === 0) {
+      const slug = key.slice(3);
+      return point.cr ? point.cr[slug] : undefined;
+    }
+    return point[key];
+  }
+
+  function formatMetric(meta, value) {
+    if (value == null) return "—";
+    if (meta.invert) return `#${fmt(value)}`;
+    if (meta.percent) return fmtShare(value);
+    return fmt(value);
+  }
+
+  /** Every metric the series actually carries, category ranks included. */
+  function availableMetrics(points) {
+    const out = [];
+    for (const meta of HISTORY_METRICS) {
+      if (points.some((p) => p[meta.key] != null)) out.push(meta);
+    }
+    const slugs = [];
+    for (const point of points) {
+      for (const slug of Object.keys(point.cr || {})) {
+        if (slugs.indexOf(slug) < 0) slugs.push(slug);
+      }
+    }
+    slugs.forEach((slug, i) => {
+      out.push({
+        key: `cr:${slug}`,
+        label: `${slug} rank`,
+        color: CATEGORY_COLORS[i % CATEGORY_COLORS.length],
+        invert: true,
+      });
+    });
+    return out;
+  }
+
   /* Geometry for the timeline: the scales, the ticks, and the plot box. Shared
    * by the renderer and by the hover handler, which has to turn a cursor
    * position back into a sample — two copies of this arithmetic would drift. */
-  function historyModel(points) {
+  function historyModel(points, enabled) {
     const W = 720;
     const H = 240;
     const pad = { t: 14, r: 52, b: 42, l: 52 };
@@ -1135,14 +1190,53 @@
     const t0 = points.length ? points[0].t : 0;
     const t1 = points.length ? points[points.length - 1].t : 1;
     const span = Math.max(1, t1 - t0);
+    const wanted = enabled && enabled.length ? enabled : HISTORY_DEFAULT;
+    const metrics = availableMetrics(points).filter((m) => wanted.indexOf(m.key) >= 0);
 
-    const viewers = points.filter((p) => p.v != null);
-    const ranks = points.filter((p) => p.r != null);
-    const vTicks = axisTicks(Math.max(1, ...viewers.map((p) => p.v)), 4);
+    /* The labelled scales go to whichever chosen metric asked for them, so a
+     * chart of only chatters still gets a left axis to read against. */
+    let leftMeta = metrics.find((m) => m.axis === "left" && !m.invert);
+    let rightMeta = metrics.find((m) => m.axis === "right" || m.invert);
+    if (!leftMeta) leftMeta = metrics.find((m) => !m.invert) || null;
+    if (rightMeta && metrics.indexOf(rightMeta) < 0) rightMeta = null;
+
+    const lines = metrics.map((meta) => {
+      const pts = [];
+      for (const point of points) {
+        const value = metricValue(point, meta.key);
+        if (value != null) pts.push({ t: point.t, value });
+      }
+      const values = pts.map((p) => p.value);
+      const low = values.length ? Math.min(...values) : 0;
+      const high = values.length ? Math.max(...values) : 1;
+      return { meta, pts, low, high, isLeft: meta === leftMeta, isRight: meta === rightMeta };
+    });
+
+    const leftLine = lines.find((l) => l.isLeft);
+    const vTicks = axisTicks(leftLine ? leftLine.high : 1, 4);
     const vTop = vTicks[vTicks.length - 1] || 1;
-    const best = ranks.length ? Math.min(...ranks.map((p) => p.r)) : 1;
-    const worst = ranks.length ? Math.max(...ranks.map((p) => p.r)) : 1;
+    const rightLine = lines.find((l) => l.isRight);
+    const best = rightLine && rightLine.pts.length ? rightLine.low : 1;
+    const worst = rightLine && rightLine.pts.length ? rightLine.high : 1;
     const rSpan = Math.max(1, worst - best);
+
+    const vy = (v) => pad.t + plotH - (v / vTop) * plotH;
+    const ry = (r) => pad.t + ((r - best) / rSpan) * plotH;
+
+    /* An overlay with no axis of its own is drawn across the middle 80% of the
+     * box: the shape is the point, and the numbers are a hover away. */
+    function normalise(line) {
+      const range = Math.max(1e-9, line.high - line.low);
+      return (value) => {
+        const share = (value - line.low) / range;
+        const placed = line.meta.invert ? share : 1 - share;
+        return pad.t + plotH * 0.1 + placed * plotH * 0.8;
+      };
+    }
+
+    for (const line of lines) {
+      line.y = line.isLeft ? vy : line.isRight ? ry : normalise(line);
+    }
 
     return {
       W,
@@ -1153,20 +1247,30 @@
       t0,
       t1,
       span,
-      viewers,
-      ranks,
+      lines,
+      leftMeta,
+      rightMeta,
       vTicks,
       vTop,
       best,
       worst,
+      /* Kept for the hover handler, which reads viewers and rank by name. */
+      viewers: (lines.find((l) => l.meta.key === "v") || { pts: [] }).pts.map((p) => ({
+        t: p.t,
+        v: p.value,
+      })),
+      ranks: (lines.find((l) => l.meta.key === "r") || { pts: [] }).pts.map((p) => ({
+        t: p.t,
+        r: p.value,
+      })),
       x: (t) => pad.l + ((t - t0) / span) * plotW,
       timeAt: (px) => t0 + ((px - pad.l) / plotW) * span,
-      vy: (v) => pad.t + plotH - (v / vTop) * plotH,
-      ry: (r) => pad.t + ((r - best) / rSpan) * plotH,
-      /* Whole ranks only — half a position does not exist. */
-      rTicks: ranks.length
-        ? Array.from(new Set([best, Math.round((best + worst) / 2), worst])).sort((a, b) => a - b)
-        : [],
+      vy,
+      ry,
+      rTicks:
+        rightLine && rightLine.pts.length
+          ? Array.from(new Set([best, Math.round((best + worst) / 2), worst])).sort((a, b) => a - b)
+          : [],
     };
   }
 
@@ -1185,22 +1289,29 @@
     return lo;
   }
 
-  /* Hand-rolled SVG: two series on one time axis, viewers filled against the
-   * left scale and rank plotted against an inverted right scale. The guide and
-   * the two markers are drawn hidden; the hover handler moves them. */
-  function historySvg(points, startedAt) {
-    const m = historyModel(points);
+  /* Hand-rolled SVG. The chosen metrics share one time axis; the two labelled
+   * scales belong to whichever of them claimed them. The guide and markers are
+   * drawn hidden — the hover handler moves them. */
+  function historySvg(points, startedAt, enabled) {
+    const m = historyModel(points, enabled);
     const { pad, plotH, plotW, W, H } = m;
     const right = W - pad.r;
     const floor = pad.t + plotH;
 
-    const grid = m.vTicks
-      .map((v) => {
-        const y = m.vy(v);
-        return `<line class="hg${v === 0 ? " hg-base" : ""}" x1="${pad.l}" y1="${y.toFixed(1)}" x2="${right}" y2="${y.toFixed(1)}"></line>
-          <text class="ha ha-l" x="${pad.l - 6}" y="${(y + 3.5).toFixed(1)}">${fmt(v)}</text>`;
-      })
-      .join("");
+    const grid = m.leftMeta
+      ? m.vTicks
+          .map((v) => {
+            const y = m.vy(v);
+            return `<line class="hg${v === 0 ? " hg-base" : ""}" x1="${pad.l}" y1="${y.toFixed(1)}" x2="${right}" y2="${y.toFixed(1)}"></line>
+              <text class="ha ha-l" x="${pad.l - 6}" y="${(y + 3.5).toFixed(1)}">${m.leftMeta.percent ? fmtShare(v) : fmt(v)}</text>`;
+          })
+          .join("")
+      : [0, 0.5, 1]
+          .map((f) => {
+            const y = pad.t + f * plotH;
+            return `<line class="hg" x1="${pad.l}" y1="${y}" x2="${right}" y2="${y}"></line>`;
+          })
+          .join("");
 
     const rankAxis = m.rTicks
       .map(
@@ -1223,21 +1334,39 @@
         ${into ? `<text class="ha ha-into" style="text-anchor:${anchor}" x="${px.toFixed(1)}" y="${H - 4}">${into} in</text>` : ""}`;
     }).join("");
 
-    const line = m.viewers.map((p) => `${m.x(p.t).toFixed(1)},${m.vy(p.v).toFixed(1)}`).join(" ");
-    const area = m.viewers.length
-      ? `<polygon class="hv-fill" points="${m.x(m.viewers[0].t).toFixed(1)},${floor} ${line} ${m.x(m.viewers[m.viewers.length - 1].t).toFixed(1)},${floor}"></polygon>`
-      : "";
-    const viewerLine = m.viewers.length ? `<polyline class="hv-line" points="${line}"></polyline>` : "";
-
-    const rankLine =
-      m.ranks.length > 1
-        ? `<polyline class="hr-line" points="${m.ranks.map((p) => `${m.x(p.t).toFixed(1)},${m.ry(p.r).toFixed(1)}`).join(" ")}"></polyline>`
-        : "";
-    const rankDots = m.ranks
-      .map(
-        (p) =>
-          `<circle class="hr-dot" cx="${m.x(p.t).toFixed(1)}" cy="${m.ry(p.r).toFixed(1)}" r="3"></circle>`
-      )
+    const series = m.lines
+      .map((line) => {
+        if (!line.pts.length) return "";
+        const path = line.pts
+          .map((p) => `${m.x(p.t).toFixed(1)},${line.y(p.value).toFixed(1)}`)
+          .join(" ");
+        const area =
+          line.meta.fill && line.isLeft
+            ? `<polygon class="hv-fill" style="fill:${line.meta.color}" points="${m.x(line.pts[0].t).toFixed(1)},${floor} ${path} ${m.x(line.pts[line.pts.length - 1].t).toFixed(1)},${floor}"></polygon>`
+            : "";
+        /* A metric measured only now and then — rank, and the category ranks —
+         * gets dots, so nobody reads a straight run between two of them as a
+         * measurement that was never taken. Judged against how many samples
+         * there are rather than an absolute count: in a four-sample window
+         * every series is small, but only some of them are sparse. */
+        const sparse = line.pts.length <= points.length * 0.6;
+        const dots = sparse
+          ? line.pts
+              .map(
+                (p) =>
+                  `<circle class="hs-dot" style="fill:${line.meta.color}" cx="${m.x(p.t).toFixed(1)}" cy="${line.y(p.value).toFixed(1)}" r="3"></circle>`
+              )
+              .join("")
+          : "";
+        /* Overlays sit behind the series that own the axes: they are there for
+         * shape, and should not shout over the numbers you can actually read. */
+        const overlay = !line.isLeft && !line.isRight ? " hs-overlay" : "";
+        const stroke =
+          line.pts.length > 1
+            ? `<polyline class="hs-line${sparse ? " hs-sparse" : ""}${overlay}" style="stroke:${line.meta.color}" points="${path}"></polyline>`
+            : "";
+        return area + stroke + dots;
+      })
       .join("");
 
     const hover = `<line class="hguide" x1="0" y1="${pad.t}" x2="0" y2="${floor}" hidden></line>
@@ -1245,11 +1374,20 @@
       <circle class="hmark hmark-r" cx="0" cy="0" r="5" hidden></circle>
       <rect class="hcatch" x="${pad.l}" y="${pad.t}" width="${plotW}" height="${plotH}"></rect>`;
 
-    return `<svg viewBox="0 0 ${W} ${H}" class="hchart" role="img" aria-label="Viewers and rank over time">
-      ${grid}${timeAxis}${area}${viewerLine}${rankLine}${rankDots}${rankAxis}${hover}
+    const legend = m.lines
+      .map(
+        (line) =>
+          `<span class="hkey"><span class="key" style="background:${line.meta.color}"></span>${escapeHtml(line.meta.label)}${
+            line.isLeft ? " (left)" : line.isRight ? " (right, #1 at top)" : ""
+          }</span>`
+      )
+      .join("");
+
+    return `<svg viewBox="0 0 ${W} ${H}" class="hchart" role="img" aria-label="Stream metrics over time">
+      ${grid}${timeAxis}${series}${rankAxis}${hover}
     </svg>
     <div class="htip" hidden></div>
-    <p class="hlegend"><span class="key hv"></span>Watching now<span class="key hr"></span>Global rank (right, #1 at top)</p>`;
+    <p class="hlegend">${legend}${m.lines.some((l) => !l.isLeft && !l.isRight) ? '<span class="hkey hnote">overlays are scaled to their own range — hover for values</span>' : ""}</p>`;
   }
 
   function clockAt(epoch, withSeconds) {
@@ -1471,7 +1609,13 @@
               <h3>Over this stream</h3>
               <p data-rr="historyNote"></p>
             </div>
-            <div class="history-controls" data-rr="historyRange"></div>
+            <div class="history-controls">
+              <div class="history-ranges" data-rr="historyRange"></div>
+              <details class="metric-picker" data-rr="historyMetrics">
+                <summary>Metrics</summary>
+                <div class="metric-list" data-rr="historyMetricList"></div>
+              </details>
+            </div>
             <div class="history-chart" data-rr="historyChart"></div>
           </section>
           <section class="charts">
@@ -1533,6 +1677,8 @@
     let historyMinutes = 0;
     let readingHistory = false;
     let pendingHistory = null;
+    let historyMetrics = null;
+    let lastHistory = null;
 
     function storageGet(key, fallback) {
       try {
@@ -2121,6 +2267,71 @@
       historyTimer = setTimeout(pollHistory, HISTORY_POLL_MS);
     }
 
+    function enabledMetrics() {
+      if (historyMetrics) return historyMetrics;
+      const saved = storageGet("rr-history-metrics", "");
+      historyMetrics = saved ? saved.split(",").filter(Boolean) : HISTORY_DEFAULT.slice();
+      return historyMetrics;
+    }
+
+    function setMetrics(keys) {
+      historyMetrics = keys;
+      storageSet("rr-history-metrics", keys.join(","));
+    }
+
+    /* Built from what the series actually carries, so a stream with no chat or
+     * no second category does not offer lines that would come back empty. */
+    function renderMetricPicker(points) {
+      const host = $("historyMetricList");
+      const picker = $("historyMetrics");
+      if (!host || !picker) return;
+      const available = availableMetrics(points);
+      if (!available.length) {
+        picker.hidden = true;
+        return;
+      }
+      picker.hidden = false;
+      const on = enabledMetrics();
+      /* Rebuild only when the offered metrics actually change. Otherwise every
+       * 30s poll — and every toggle — would replace the checkboxes under a
+       * cursor that is in the middle of using them. */
+      const signature = available.map((meta) => meta.key).join(",");
+      if (host.dataset.keys === signature) {
+        host.querySelectorAll("input[type=checkbox]").forEach((box) => {
+          box.checked = on.indexOf(box.value) >= 0;
+        });
+        return;
+      }
+      host.dataset.keys = signature;
+      host.innerHTML = available
+        .map(
+          (meta) =>
+            `<label class="metric-item"><input type="checkbox" value="${escapeHtml(meta.key)}"${
+              on.indexOf(meta.key) >= 0 ? " checked" : ""
+            }><span class="key" style="background:${meta.color}"></span>${escapeHtml(meta.label)}</label>`
+        )
+        .join("");
+      host.querySelectorAll("input[type=checkbox]").forEach((box) => {
+        box.addEventListener("change", () => {
+          const keys = [...host.querySelectorAll("input:checked")].map((b) => b.value);
+          /* Never leave an empty chart — the last line stays lit. */
+          if (!keys.length) {
+            box.checked = true;
+            return;
+          }
+          setMetrics(keys);
+          readingHistory = false;
+          if (pendingHistory) {
+            const held = pendingHistory;
+            pendingHistory = null;
+            renderHistory(held);
+          } else if (lastHistory) {
+            renderHistory(lastHistory);
+          }
+        });
+      });
+    }
+
     /* The server reports when the stream went live; a rank we already hold
      * knows too. Either way it is only meaningful for the stream on screen. */
     function historyStart(series) {
@@ -2170,6 +2381,7 @@
         return;
       }
       historyWrap.hidden = false;
+      lastHistory = series;
       const points = series.points || [];
       if (points.length < 2) {
         chart.innerHTML = "";
@@ -2177,7 +2389,8 @@
         return;
       }
       const startedAt = historyStart(series);
-      chart.innerHTML = historySvg(points, startedAt);
+      renderMetricPicker(points);
+      chart.innerHTML = historySvg(points, startedAt, enabledMetrics());
       wireHistoryHover(chart, points, startedAt);
       const viewers = points.filter((p) => p.v != null);
       const ranks = points.filter((p) => p.r != null);
@@ -2208,7 +2421,7 @@
       const svg = chart.querySelector(".hchart");
       const tip = chart.querySelector(".htip");
       if (!svg || !tip || points.length < 2) return;
-      const model = historyModel(points);
+      const model = historyModel(points, enabledMetrics());
       const guide = svg.querySelector(".hguide");
       const markV = svg.querySelector(".hmark-v");
       const markR = svg.querySelector(".hmark-r");
@@ -2282,20 +2495,25 @@
       svg.addEventListener("pointerleave", hide);
     }
 
+    /* One row per drawn metric — the card and the chart must agree about what
+     * is being shown. Metrics are sampled at different rates, so a row falls
+     * back to that series' nearest reading and says when it was taken rather
+     * than going blank on a sample that did not carry it. */
     function historyTipHtml(point, model, nearestV, nearestR, startedAt) {
       const rows = [];
-      const viewer = nearestV >= 0 ? model.viewers[nearestV] : null;
-      if (point.v != null) rows.push(["Watching", fmt(point.v)]);
-      else if (viewer) rows.push(["Watching", `${fmt(viewer.v)} (${clockAt(viewer.t)})`]);
-      const rank = point.r != null ? point : nearestR >= 0 ? model.ranks[nearestR] : null;
-      if (rank) {
-        const when = rank === point ? "" : ` (${clockAt(rank.t)})`;
-        rows.push(["Global rank", `#${fmt(rank.r)}${rank.n ? ` of ${fmt(rank.n)}` : ""}${when}`]);
+      for (const line of model.lines) {
+        if (!line.pts.length) continue;
+        const here = metricValue(point, line.meta.key);
+        if (here != null) {
+          const of = line.meta.key === "r" && point.n ? ` of ${fmt(point.n)}` : "";
+          rows.push([line.meta.label, `${formatMetric(line.meta, here)}${of}`]);
+          continue;
+        }
+        const i = nearestIndex(line.pts, point.t);
+        if (i < 0) continue;
+        const near = line.pts[i];
+        rows.push([line.meta.label, `${formatMetric(line.meta, near.value)} (${clockAt(near.t)})`]);
       }
-      if (point.c != null) rows.push(["Chatting", fmt(point.c)]);
-      if (point.e != null) rows.push(["Engagement", fmtShare(point.e)]);
-      if (point.m != null) rows.push(["Messages / min", String(point.m)]);
-      if (point.l != null) rows.push(["Likes", fmt(point.l)]);
       const into = startedAt ? elapsedLabel(point.t - startedAt) : "";
       return (
         `<p class="htip-time">${clockAt(point.t, true)}${into ? `<span>${into} in</span>` : ""}</p>` +
@@ -2648,6 +2866,7 @@
     edition,
     historySvg,
     historyModel,
+    availableMetrics,
     nearestIndex,
     axisTicks,
     elapsedLabel,
