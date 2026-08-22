@@ -38,18 +38,22 @@ ok("fills under it", svg.includes("hv-fill"));
 ok("marks each rank point", (svg.match(/hs-dot/g) || []).length === 2, svg.match(/hs-dot/g));
 ok("draws the sparse rank series dashed", svg.includes("hs-sparse"));
 ok("one hover catcher over the plot", (svg.match(/hcatch/g) || []).length === 1);
-ok("a guide and two markers to move", svg.includes("hguide") && svg.includes("hmark-v") && svg.includes("hmark-r"));
+ok("a guide and one marker per series to move", svg.includes("hguide") && (svg.match(/class="hmark"/g) || []).length === 2, svg.match(/class="hmark"/g));
 ok("no native title tooltips left to double up", !svg.includes("<title>"));
 ok("labels the best rank at the top", svg.includes("#1"));
 
 // --- readable increments ----------------------------------------------------
 
-ok("gridlines are labelled", (svg.match(/class="ha ha-l"/g) || []).length >= 4, svg.match(/class="ha ha-l"/g));
+ok("gridlines are labelled", (svg.match(/ha-metric ha-l/g) || []).length >= 4, svg.match(/ha-metric ha-l/g));
 ok("time axis is labelled across", (svg.match(/class="hg hg-t"/g) || []).length === 5);
 ok("steps land on round numbers", axisTicks(1802, 4).join(",") === "0,500,1000,1500,2000", axisTicks(1802, 4));
 ok("...for small streams too", axisTicks(7, 4).join(",") === "0,2,4,6,8", axisTicks(7, 4));
 ok("...and for a single viewer", axisTicks(1, 4).join(",") === "0,0.25,0.5,0.75,1", axisTicks(1, 4));
-ok("the ceiling is a gridline, so the line never touches the top", historyModel(real).vTop === 2000, historyModel(real).vTop);
+ok("the ceiling is a gridline, so the line never touches the top", (() => {
+  const m = historyModel(real);
+  const top = m.axisLabels.filter((l) => l.side === "left").map((l) => l.text);
+  return top.indexOf("2,000") >= 0;
+})(), historyModel(real).axisLabels.map((l) => l.text));
 ok("no NaN coordinates", !/NaN/.test(svg));
 
 // x positions must be monotonic across the viewer line
@@ -115,7 +119,37 @@ const three = historySvg(rich, null, ["v", "c", "e"]);
 ok("draws one line per chosen metric", (three.match(/hs-line/g) || []).length === 3, three.match(/hs-line/g));
 ok("leaves out what was not chosen", !three.includes("#7cc4ff"), "rank colour present");
 ok("legend names the chosen metrics", three.includes("Chatters") && three.includes("Engagement"));
-ok("legend warns that overlays have their own scale", three.includes("scaled to their own range"));
+ok("legend says the shared side keeps separate scales", three.includes("each line keeps its own scale"));
+// --- sides, and a number for every metric ------------------------------------
+
+const mixed = historyModel(rich, ["v", "c", "r", "cr:news"]);
+ok("counts go left", mixed.lines.filter((l) => l.side === "left").map((l) => l.meta.key).join(",") === "v,c");
+ok("ranks go right", mixed.lines.filter((l) => l.side === "right").map((l) => l.meta.key).join(",") === "r,cr:news");
+ok("every drawn metric gets numbers", new Set(mixed.axisLabels.map((l) => l.color)).size === 4,
+   mixed.axisLabels.map((l) => l.text + l.color));
+ok("numbers carry their series' colour", mixed.axisLabels.every((l) => /^#[0-9a-f]{6}$/i.test(l.color)));
+ok("a metric sharing a side is not called solo", mixed.lines.every((l) => !l.solo));
+
+const soloBoth = historyModel(rich, ["v", "r"]);
+ok("one per side keeps the full labelled axes", soloBoth.lines.every((l) => l.solo));
+
+// A rank that never moved must not read as the best it could possibly be.
+const stuck = historyModel([{ t: T, r: 4 }, { t: T + 30, r: 4 }, { t: T + 60, r: 4 }], ["r"]);
+ok("a flat series is centred, not pinned", Math.abs(stuck.lines[0].y(4) - (stuck.pad.t + stuck.plotH / 2)) < 0.01,
+   stuck.lines[0].y(4));
+ok("...and still gets its number", stuck.axisLabels.map((l) => l.text).join(",") === "#4", stuck.axisLabels);
+
+// Category ranks are named from the payload when it knows the label.
+const named = historySvg(rich, null, ["cr:news"], { news: "News" });
+ok("category ranks use the label, not the slug", named.includes("News rank") && !named.includes("news rank"));
+ok("...falling back to the slug", historySvg(rich, null, ["cr:news"]).includes("news rank"));
+
+// Dots stop once they would merge into a caterpillar.
+const many = [];
+for (let i = 0; i < 120; i++) many.push({ t: T + i * 30, v: 100 + i, r: i % 2 ? 3 : 4 });
+ok("a dense sparse series drops its dots", !historySvg(many, null, ["v", "r"]).includes("hs-dot"));
+ok("...but a countable one keeps them", historySvg(real, null, ["v", "r"]).includes("hs-dot"));
+
 ok("overlays stay inside the plot", (() => {
   const m = historyModel(rich, ["v", "c", "e"]);
   const line = m.lines.find((l) => l.meta.key === "e");
@@ -128,7 +162,8 @@ ok("overlays stay inside the plot", (() => {
 const chatOnly = historyModel(rich, ["c"]);
 ok("a lone metric claims the left axis", chatOnly.leftMeta && chatOnly.leftMeta.key === "c", chatOnly.leftMeta);
 ok("...and gets labelled gridlines", historySvg(rich, null, ["c"]).includes("ha-l"));
-ok("no rank chosen means no rank axis", !historySvg(rich, null, ["c"]).includes("ha-r"));
+ok("no rank chosen means nothing on the right",
+   historyModel(rich, ["c"]).axisLabels.every((l) => l.side === "left"));
 
 const catOnly = historyModel(rich, ["cr:news"]);
 ok("a category rank is invertible like the global one", catOnly.lines[0].meta.invert === true);

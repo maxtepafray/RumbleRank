@@ -242,10 +242,12 @@ labels its time axis both ways, and the tooltip says "6:22:30 PM · 2h 15m in".
 **Metrics ▾** picks what the chart draws — watching, global rank, chatters,
 engagement, messages per minute, likes, and a line per category rank. Only
 metrics the timeline actually carries are offered, and the choice is remembered.
-Watching and rank own the two labelled scales; anything else is drawn against
-its own range, since viewers in the thousands and engagement near 2% cannot
-share a ruler. Hover for exact values — the tooltip lists every drawn metric,
-and says when a sparsely-sampled one was last measured.
+Metrics of a kind share a side: ranks read down the right, counts and rates down
+the left, each in its own colour. A metric alone on its side gets a full
+labelled axis; when several share one, each still prints its own high and low,
+because viewers in the thousands and engagement near 2% have no common ruler.
+Hover for exact values — every drawn metric gets a marker and a row in the
+tooltip, and a sparsely-sampled one says when it was last measured.
 
 Two cadences, because the two numbers cost very different amounts. Viewers (`v`)
 and chat (`c`, `e`, `m`) are cheap, so a sampler takes them every 30 seconds

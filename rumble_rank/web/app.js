@@ -1156,7 +1156,7 @@
   }
 
   /** Every metric the series actually carries, category ranks included. */
-  function availableMetrics(points) {
+  function availableMetrics(points, categoryLabels) {
     const out = [];
     for (const meta of HISTORY_METRICS) {
       if (points.some((p) => p[meta.key] != null)) out.push(meta);
@@ -1168,9 +1168,10 @@
       }
     }
     slugs.forEach((slug, i) => {
+      const named = (categoryLabels && categoryLabels[slug]) || slug;
       out.push({
         key: `cr:${slug}`,
-        label: `${slug} rank`,
+        label: `${named} rank`,
         color: CATEGORY_COLORS[i % CATEGORY_COLORS.length],
         invert: true,
       });
@@ -1180,25 +1181,25 @@
 
   /* Geometry for the timeline: the scales, the ticks, and the plot box. Shared
    * by the renderer and by the hover handler, which has to turn a cursor
-   * position back into a sample — two copies of this arithmetic would drift. */
-  function historyModel(points, enabled) {
+   * position back into a sample — two copies of this arithmetic would drift.
+   *
+   * Metrics of a kind share a side: ranks read down the right, counts and rates
+   * down the left. A metric alone on its side gets a full labelled axis; when
+   * several share one, each prints its own range in its own colour, because
+   * viewers in the thousands and engagement near 2% have no common ruler. */
+  function historyModel(points, enabled, categoryLabels) {
     const W = 720;
     const H = 240;
-    const pad = { t: 14, r: 52, b: 42, l: 52 };
+    const pad = { t: 14, r: 62, b: 42, l: 62 };
     const plotW = W - pad.l - pad.r;
     const plotH = H - pad.t - pad.b;
     const t0 = points.length ? points[0].t : 0;
     const t1 = points.length ? points[points.length - 1].t : 1;
     const span = Math.max(1, t1 - t0);
     const wanted = enabled && enabled.length ? enabled : HISTORY_DEFAULT;
-    const metrics = availableMetrics(points).filter((m) => wanted.indexOf(m.key) >= 0);
-
-    /* The labelled scales go to whichever chosen metric asked for them, so a
-     * chart of only chatters still gets a left axis to read against. */
-    let leftMeta = metrics.find((m) => m.axis === "left" && !m.invert);
-    let rightMeta = metrics.find((m) => m.axis === "right" || m.invert);
-    if (!leftMeta) leftMeta = metrics.find((m) => !m.invert) || null;
-    if (rightMeta && metrics.indexOf(rightMeta) < 0) rightMeta = null;
+    const metrics = availableMetrics(points, categoryLabels).filter(
+      (m) => wanted.indexOf(m.key) >= 0
+    );
 
     const lines = metrics.map((meta) => {
       const pts = [];
@@ -1207,35 +1208,89 @@
         if (value != null) pts.push({ t: point.t, value });
       }
       const values = pts.map((p) => p.value);
-      const low = values.length ? Math.min(...values) : 0;
-      const high = values.length ? Math.max(...values) : 1;
-      return { meta, pts, low, high, isLeft: meta === leftMeta, isRight: meta === rightMeta };
+      return {
+        meta,
+        pts,
+        low: values.length ? Math.min(...values) : 0,
+        high: values.length ? Math.max(...values) : 1,
+        side: meta.invert ? "right" : "left",
+      };
     });
 
-    const leftLine = lines.find((l) => l.isLeft);
-    const vTicks = axisTicks(leftLine ? leftLine.high : 1, 4);
-    const vTop = vTicks[vTicks.length - 1] || 1;
-    const rightLine = lines.find((l) => l.isRight);
-    const best = rightLine && rightLine.pts.length ? rightLine.low : 1;
-    const worst = rightLine && rightLine.pts.length ? rightLine.high : 1;
-    const rSpan = Math.max(1, worst - best);
+    const axisLabels = [];
+    let gridTicks = null;
 
-    const vy = (v) => pad.t + plotH - (v / vTop) * plotH;
-    const ry = (r) => pad.t + ((r - best) / rSpan) * plotH;
-
-    /* An overlay with no axis of its own is drawn across the middle 80% of the
-     * box: the shape is the point, and the numbers are a hover away. */
-    function normalise(line) {
-      const range = Math.max(1e-9, line.high - line.low);
+    /* Its own range across the middle of the box. A series that never moved is
+     * centred rather than pinned to an edge, where it would read as the best
+     * or worst it could possibly be. */
+    function banded(line) {
+      const range = line.high - line.low;
       return (value) => {
-        const share = (value - line.low) / range;
+        const share = range > 1e-9 ? (value - line.low) / range : 0.5;
         const placed = line.meta.invert ? share : 1 - share;
-        return pad.t + plotH * 0.1 + placed * plotH * 0.8;
+        return pad.t + plotH * 0.08 + placed * plotH * 0.84;
       };
     }
 
-    for (const line of lines) {
-      line.y = line.isLeft ? vy : line.isRight ? ry : normalise(line);
+    for (const side of ["left", "right"]) {
+      const group = lines.filter((l) => l.side === side);
+      if (!group.length) continue;
+      if (group.length === 1) {
+        const line = group[0];
+        line.solo = true;
+        if (line.meta.invert) {
+          const flat = line.high === line.low;
+          const rSpan = Math.max(1, line.high - line.low);
+          line.y = flat
+            ? () => pad.t + plotH / 2
+            : (r) => pad.t + ((r - line.low) / rSpan) * plotH;
+          const ticks = flat
+            ? [line.low]
+            : Array.from(
+                new Set([line.low, Math.round((line.low + line.high) / 2), line.high])
+              );
+          for (const tick of ticks) {
+            axisLabels.push({ side, y: line.y(tick), text: `#${fmt(tick)}`, color: line.meta.color });
+          }
+        } else {
+          const ticks = axisTicks(line.high, 4);
+          const top = ticks[ticks.length - 1] || 1;
+          line.y = (v) => pad.t + plotH - (v / top) * plotH;
+          gridTicks = ticks.map((v) => ({ y: line.y(v), zero: v === 0 }));
+          for (const tick of ticks) {
+            axisLabels.push({
+              side,
+              y: line.y(tick),
+              text: line.meta.percent ? fmtShare(tick) : fmt(tick),
+              color: line.meta.color,
+            });
+          }
+        }
+      } else {
+        /* Stacked a little apart, or every series' top label would land on the
+         * same pixel as every other's. */
+        group.forEach((line, i) => {
+          line.solo = false;
+          line.y = banded(line);
+          const offset = i * 12;
+          const topValue = line.meta.invert ? line.low : line.high;
+          const bottomValue = line.meta.invert ? line.high : line.low;
+          axisLabels.push({
+            side,
+            y: line.y(topValue) + offset,
+            text: formatMetric(line.meta, topValue),
+            color: line.meta.color,
+          });
+          if (line.high !== line.low) {
+            axisLabels.push({
+              side,
+              y: line.y(bottomValue) - offset,
+              text: formatMetric(line.meta, bottomValue),
+              color: line.meta.color,
+            });
+          }
+        });
+      }
     }
 
     return {
@@ -1248,29 +1303,12 @@
       t1,
       span,
       lines,
-      leftMeta,
-      rightMeta,
-      vTicks,
-      vTop,
-      best,
-      worst,
-      /* Kept for the hover handler, which reads viewers and rank by name. */
-      viewers: (lines.find((l) => l.meta.key === "v") || { pts: [] }).pts.map((p) => ({
-        t: p.t,
-        v: p.value,
-      })),
-      ranks: (lines.find((l) => l.meta.key === "r") || { pts: [] }).pts.map((p) => ({
-        t: p.t,
-        r: p.value,
-      })),
+      axisLabels,
+      gridTicks,
+      leftMeta: (lines.find((l) => l.side === "left" && l.solo) || {}).meta || null,
+      rightMeta: (lines.find((l) => l.side === "right" && l.solo) || {}).meta || null,
       x: (t) => pad.l + ((t - t0) / span) * plotW,
       timeAt: (px) => t0 + ((px - pad.l) / plotW) * span,
-      vy,
-      ry,
-      rTicks:
-        rightLine && rightLine.pts.length
-          ? Array.from(new Set([best, Math.round((best + worst) / 2), worst])).sort((a, b) => a - b)
-          : [],
     };
   }
 
@@ -1289,34 +1327,29 @@
     return lo;
   }
 
-  /* Hand-rolled SVG. The chosen metrics share one time axis; the two labelled
-   * scales belong to whichever of them claimed them. The guide and markers are
-   * drawn hidden — the hover handler moves them. */
-  function historySvg(points, startedAt, enabled) {
-    const m = historyModel(points, enabled);
+  /* Hand-rolled SVG. The chosen metrics share one time axis; each side of the
+   * chart carries the numbers for the metrics drawn against it, in their own
+   * colours. The guide and markers are drawn hidden — the hover handler moves
+   * them. */
+  function historySvg(points, startedAt, enabled, categoryLabels) {
+    const m = historyModel(points, enabled, categoryLabels);
     const { pad, plotH, plotW, W, H } = m;
     const right = W - pad.r;
     const floor = pad.t + plotH;
 
-    const grid = m.leftMeta
-      ? m.vTicks
-          .map((v) => {
-            const y = m.vy(v);
-            return `<line class="hg${v === 0 ? " hg-base" : ""}" x1="${pad.l}" y1="${y.toFixed(1)}" x2="${right}" y2="${y.toFixed(1)}"></line>
-              <text class="ha ha-l" x="${pad.l - 6}" y="${(y + 3.5).toFixed(1)}">${m.leftMeta.percent ? fmtShare(v) : fmt(v)}</text>`;
-          })
-          .join("")
-      : [0, 0.5, 1]
-          .map((f) => {
-            const y = pad.t + f * plotH;
-            return `<line class="hg" x1="${pad.l}" y1="${y}" x2="${right}" y2="${y}"></line>`;
-          })
-          .join("");
-
-    const rankAxis = m.rTicks
+    const grid = (m.gridTicks || [0, 0.5, 1].map((f) => ({ y: pad.t + f * plotH })))
       .map(
-        (r) =>
-          `<text class="ha ha-r" x="${right + 6}" y="${(m.ry(r) + 3.5).toFixed(1)}">#${fmt(r)}</text>`
+        (tick) =>
+          `<line class="hg${tick.zero ? " hg-base" : ""}" x1="${pad.l}" y1="${tick.y.toFixed(1)}" x2="${right}" y2="${tick.y.toFixed(1)}"></line>`
+      )
+      .join("");
+
+    const axis = m.axisLabels
+      .map(
+        (label) =>
+          `<text class="ha ha-metric${label.side === "left" ? " ha-l" : ""}" style="fill:${label.color}" x="${
+            label.side === "left" ? pad.l - 6 : right + 6
+          }" y="${(label.y + 3.5).toFixed(1)}">${escapeHtml(label.text)}</text>`
       )
       .join("");
 
@@ -1341,26 +1374,24 @@
           .map((p) => `${m.x(p.t).toFixed(1)},${line.y(p.value).toFixed(1)}`)
           .join(" ");
         const area =
-          line.meta.fill && line.isLeft
+          line.meta.fill && line.solo && line.side === "left"
             ? `<polygon class="hv-fill" style="fill:${line.meta.color}" points="${m.x(line.pts[0].t).toFixed(1)},${floor} ${path} ${m.x(line.pts[line.pts.length - 1].t).toFixed(1)},${floor}"></polygon>`
             : "";
         /* A metric measured only now and then — rank, and the category ranks —
-         * gets dots, so nobody reads a straight run between two of them as a
-         * measurement that was never taken. Judged against how many samples
-         * there are rather than an absolute count: in a four-sample window
-         * every series is small, but only some of them are sparse. */
+         * is dashed, so nobody reads a straight run between two of them as a
+         * measurement that was never taken. Dots go on top only while they are
+         * still countable; past that they merge into a caterpillar. */
         const sparse = line.pts.length <= points.length * 0.6;
-        const dots = sparse
-          ? line.pts
-              .map(
-                (p) =>
-                  `<circle class="hs-dot" style="fill:${line.meta.color}" cx="${m.x(p.t).toFixed(1)}" cy="${line.y(p.value).toFixed(1)}" r="3"></circle>`
-              )
-              .join("")
-          : "";
-        /* Overlays sit behind the series that own the axes: they are there for
-         * shape, and should not shout over the numbers you can actually read. */
-        const overlay = !line.isLeft && !line.isRight ? " hs-overlay" : "";
+        const dots =
+          sparse && line.pts.length <= 20
+            ? line.pts
+                .map(
+                  (p) =>
+                    `<circle class="hs-dot" style="fill:${line.meta.color}" cx="${m.x(p.t).toFixed(1)}" cy="${line.y(p.value).toFixed(1)}" r="3"></circle>`
+                )
+                .join("")
+            : "";
+        const overlay = line.solo ? "" : " hs-overlay";
         const stroke =
           line.pts.length > 1
             ? `<polyline class="hs-line${sparse ? " hs-sparse" : ""}${overlay}" style="stroke:${line.meta.color}" points="${path}"></polyline>`
@@ -1369,25 +1400,33 @@
       })
       .join("");
 
+    /* One marker per drawn series: they are sampled at different rates, so the
+     * cursor lands on a different reading of each. */
+    const marks = m.lines
+      .map(
+        (line, i) =>
+          `<circle class="hmark" data-line="${i}" style="fill:${line.meta.color}" cx="0" cy="0" r="4" hidden></circle>`
+      )
+      .join("");
+
     const hover = `<line class="hguide" x1="0" y1="${pad.t}" x2="0" y2="${floor}" hidden></line>
-      <circle class="hmark hmark-v" cx="0" cy="0" r="4" hidden></circle>
-      <circle class="hmark hmark-r" cx="0" cy="0" r="5" hidden></circle>
+      ${marks}
       <rect class="hcatch" x="${pad.l}" y="${pad.t}" width="${plotW}" height="${plotH}"></rect>`;
 
     const legend = m.lines
       .map(
         (line) =>
           `<span class="hkey"><span class="key" style="background:${line.meta.color}"></span>${escapeHtml(line.meta.label)}${
-            line.isLeft ? " (left)" : line.isRight ? " (right, #1 at top)" : ""
+            line.solo ? ` (${line.side}${line.meta.invert ? ", #1 at top" : ""})` : ""
           }</span>`
       )
       .join("");
 
     return `<svg viewBox="0 0 ${W} ${H}" class="hchart" role="img" aria-label="Stream metrics over time">
-      ${grid}${timeAxis}${series}${rankAxis}${hover}
+      ${grid}${timeAxis}${series}${axis}${hover}
     </svg>
     <div class="htip" hidden></div>
-    <p class="hlegend">${legend}${m.lines.some((l) => !l.isLeft && !l.isRight) ? '<span class="hkey hnote">overlays are scaled to their own range — hover for values</span>' : ""}</p>`;
+    <p class="hlegend">${legend}${m.lines.some((l) => !l.solo) ? '<span class="hkey hnote">sharing a side — each line keeps its own scale</span>' : ""}</p>`;
   }
 
   function clockAt(epoch, withSeconds) {
@@ -2285,7 +2324,7 @@
       const host = $("historyMetricList");
       const picker = $("historyMetrics");
       if (!host || !picker) return;
-      const available = availableMetrics(points);
+      const available = availableMetrics(points, categoryLabels());
       if (!available.length) {
         picker.hidden = true;
         return;
@@ -2334,6 +2373,15 @@
 
     /* The server reports when the stream went live; a rank we already hold
      * knows too. Either way it is only meaningful for the stream on screen. */
+    /* slug -> the label Rumble shows, from the rank we already have. */
+    function categoryLabels() {
+      const out = {};
+      for (const cat of (lastPayload && lastPayload.category_ranks) || []) {
+        if (cat.slug) out[cat.slug] = cat.label || cat.slug;
+      }
+      return out;
+    }
+
     function historyStart(series) {
       const fromServer = series && series.started_at;
       if (fromServer) return fromServer;
@@ -2390,7 +2438,7 @@
       }
       const startedAt = historyStart(series);
       renderMetricPicker(points);
-      chart.innerHTML = historySvg(points, startedAt, enabledMetrics());
+      chart.innerHTML = historySvg(points, startedAt, enabledMetrics(), categoryLabels());
       wireHistoryHover(chart, points, startedAt);
       const viewers = points.filter((p) => p.v != null);
       const ranks = points.filter((p) => p.r != null);
@@ -2421,10 +2469,9 @@
       const svg = chart.querySelector(".hchart");
       const tip = chart.querySelector(".htip");
       if (!svg || !tip || points.length < 2) return;
-      const model = historyModel(points, enabledMetrics());
+      const model = historyModel(points, enabledMetrics(), categoryLabels());
       const guide = svg.querySelector(".hguide");
-      const markV = svg.querySelector(".hmark-v");
-      const markR = svg.querySelector(".hmark-r");
+      const marks = [...svg.querySelectorAll(".hmark")];
 
       /* SVG elements have no `hidden` IDL property — assigning one sets a
        * useless expando and leaves the attribute (and so `display: none`) in
@@ -2442,8 +2489,7 @@
         }
         tip.hidden = true;
         reveal(guide, false);
-        reveal(markV, false);
-        reveal(markR, false);
+        marks.forEach((mark) => reveal(mark, false));
       }
 
       function show(event) {
@@ -2463,24 +2509,19 @@
         guide.setAttribute("x2", px);
         reveal(guide, true);
 
-        /* Viewers are sampled far more often than rank, so the two markers
-         * track different samples: the nearest reading of each. */
-        const nearestV = nearestIndex(model.viewers, point.t);
-        if (nearestV >= 0) {
-          const v = model.viewers[nearestV];
-          markV.setAttribute("cx", model.x(v.t));
-          markV.setAttribute("cy", model.vy(v.v));
-          reveal(markV, true);
-        }
-        const nearestR = nearestIndex(model.ranks, point.t);
-        if (nearestR >= 0) {
-          const r = model.ranks[nearestR];
-          markR.setAttribute("cx", model.x(r.t));
-          markR.setAttribute("cy", model.ry(r.r));
-          reveal(markR, true);
-        }
+        /* Each series is sampled at its own rate, so every marker lands on
+         * that series' nearest reading rather than on one shared sample. */
+        marks.forEach((mark, i) => {
+          const line = model.lines[i];
+          if (!line || !line.pts.length) return reveal(mark, false);
+          const at = nearestIndex(line.pts, point.t);
+          if (at < 0) return reveal(mark, false);
+          mark.setAttribute("cx", model.x(line.pts[at].t));
+          mark.setAttribute("cy", line.y(line.pts[at].value));
+          reveal(mark, true);
+        });
 
-        tip.innerHTML = historyTipHtml(point, model, nearestV, nearestR, startedAt);
+        tip.innerHTML = historyTipHtml(point, model, startedAt);
         tip.hidden = false;
         /* Sit beside the guide, and flip to its left rather than lie on top of
          * the line once there is no room to the right. */
@@ -2499,7 +2540,7 @@
      * is being shown. Metrics are sampled at different rates, so a row falls
      * back to that series' nearest reading and says when it was taken rather
      * than going blank on a sample that did not carry it. */
-    function historyTipHtml(point, model, nearestV, nearestR, startedAt) {
+    function historyTipHtml(point, model, startedAt) {
       const rows = [];
       for (const line of model.lines) {
         if (!line.pts.length) continue;

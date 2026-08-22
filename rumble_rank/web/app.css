@@ -831,8 +831,6 @@ footer code { color: var(--ink); }
 .hchart .hcatch { fill: transparent; }
 .hchart .hguide { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
 .hchart .hmark { stroke: var(--card); stroke-width: 2; }
-.hchart .hmark-v { fill: var(--accent); }
-.hchart .hmark-r { fill: #7cc4ff; }
 /* SVG has no hidden attribute of its own — CSS has to honour it. */
 .hchart [hidden] { display: none; }
 .hchart .hv-fill { opacity: 0.14; }
@@ -841,7 +839,7 @@ footer code { color: var(--ink); }
 .hchart .hs-line.hs-overlay { stroke-width: 1.5; opacity: 0.85; }
 .hchart .hv-hit { fill: transparent; }
 .hchart .ha { fill: var(--muted); font-size: 11px; }
-.hchart .ha-r { fill: #7cc4ff; }
+.hchart .ha-metric { font-weight: 600; }
 .hchart .ha-into { fill: var(--muted); font-size: 10px; opacity: 0.85; }
 .hchart .ha-end { text-anchor: end; }
 
