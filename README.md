@@ -99,6 +99,9 @@ rumble-rank [--host HOST] [--port PORT] [--no-browser] [--quiet] [--version]
 6. Plots a **viewer mix** bar chart per ranking — the share of streams at 0, 1, 2, … viewers, with this stream's bucket highlighted.
 7. For categories, also ranks and charts **likes** (`rumble_votes`). The global `/browse/live` cards don't carry likes, so there is no global like rank.
 8. Compares viewers against live **Editor Picks** (`/editor-picks`): "better than X of Y live picks."
+9. Measures **chat activity** for the tracked stream: distinct people posting in a
+   rolling 5-minute window, chatters per 1,000 viewers, messages per minute, and
+   session totals.
 
 Tick **Rank without Editor Picks** to drop Rumble's promoted streams from the
 comparison: every rank, count, percentile, share and chart is recomputed from the
@@ -121,7 +124,8 @@ The app serves a read-only API on the same port — useful for OBS overlays, bot
 | `GET` | `/api/health` | Is the server up, and is there a snapshot? |
 | `GET` | `/api/version` | Name and version. |
 | `GET` | `/api/latest` | The full last payload, including catalog arrays. |
-| `GET` | `/api/summary` | Ranks, shares, likes — no catalog arrays. |
+| `GET` | `/api/summary` | Ranks, shares, likes, chat activity — no catalog arrays. |
+| `GET` | `/api/chat` | Live chat activity for the tracked stream. |
 | `GET` | `/api/stream` | SSE: one `event: rank` JSON object per ingest. |
 | `POST` | `/api/ingest` | Ranker only, localhost only. |
 
@@ -132,6 +136,29 @@ curl -sN http://127.0.0.1:8765/api/stream
 
 `/api/latest` and `/api/summary` return `404` until you have ranked something at
 least once. Turn on **Auto-refresh** in the UI to keep the snapshot warm.
+
+### Chat activity
+
+While the local app is running and **Publish to local API** is ticked, the server
+follows the tracked stream's chat and counts who is actually talking:
+
+```bash
+curl -s http://127.0.0.1:8765/api/chat
+```
+
+```json
+{ "active_chatters": 53, "chatters_per_1k_viewers": 29.8,
+  "messages_per_minute": 58.9, "session_chatters": 53, "warming_up": false }
+```
+
+Rumble's chat feed is Server-Sent Events at `{chat_api}/chat/{chat_id}/stream`,
+both read off the stream page. It needs no key, but it answers **403 to any
+browser `Origin` that is not rumble.com** — so the connection is held by the
+local server, and this is the one feature the extension cannot do on its own.
+One stream is followed at a time: ranking another moves the watcher, which
+resets the counters. `warming_up` is true until the 5-minute window is genuinely
+covered; the feed replays roughly 50 recent messages on connect, so a busy chat
+fills in immediately and a quiet one takes the full five minutes.
 
 ### Run it as a background service
 

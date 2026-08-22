@@ -10,6 +10,7 @@ snapshots for GET /api/latest and GET /api/stream.
   GET  /api/version
   GET  /api/latest
   GET  /api/summary
+  GET  /api/chat        live chat activity for the tracked stream
   GET  /api/stream      SSE
   POST /api/ingest
 
@@ -31,6 +32,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from rumble_rank import APP_NAME, __version__
+from rumble_rank.chat import ChatWatcher
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -59,6 +61,58 @@ _write_lock = threading.Lock()
 _latest: dict | None = None
 _updated_at: str | None = None
 _clients: list = []
+#: At most one chat watcher runs, following whichever stream was ranked last.
+_chat_lock = threading.Lock()
+_chat: ChatWatcher | None = None
+
+
+def _track_chat(payload: dict) -> None:
+    """Point the chat watcher at the stream this snapshot is about.
+
+    The ranker sends the chat id it read off the stream page. Re-ranking the
+    same stream keeps the watcher (and its rolling window) alive; ranking a
+    different one retires the old watcher, since only the tracked stream's chat
+    is ever measured.
+    """
+    stream = payload.get("stream") or {}
+    chat_id = stream.get("chat_id") or stream.get("video_id")
+    api_base = stream.get("chat_api") or None
+    global _chat
+    with _chat_lock:
+        if chat_id is None:
+            if _chat is not None:
+                _chat.stop()
+                _chat = None
+            return
+        chat_id = str(chat_id)
+        if _chat is not None and _chat.chat_id == chat_id:
+            return
+        if _chat is not None:
+            _chat.stop()
+        _chat = ChatWatcher(chat_id, api_base)
+        _chat.start()
+
+
+def _chat_stats(viewers: object = None) -> dict | None:
+    """Chat activity, or None when nothing is being watched.
+
+    Takes `viewers` rather than reading the snapshot itself: callers already
+    hold _lock, which is not reentrant.
+    """
+    with _chat_lock:
+        watcher = _chat
+    if watcher is None:
+        return None
+    return watcher.stats(viewers)
+
+
+def stop_chat() -> None:
+    """Retire the chat watcher, if one is running."""
+    global _chat
+    with _chat_lock:
+        if _chat is not None:
+            _chat.stop()
+            _chat = None
 
 
 def _write_sse(handler: BaseHTTPRequestHandler, blob: bytes) -> None:
@@ -121,6 +175,7 @@ def _summary(payload: dict) -> dict:
         )
     return {
         "updated_at": _updated_at,
+        "chat": _chat_stats(payload.get("viewers")),
         "stream": payload.get("stream"),
         "watching": payload.get("watching"),
         "viewers": payload.get("viewers"),
@@ -223,6 +278,13 @@ class Handler(BaseHTTPRequestHandler):
                 if _latest is None:
                     return self._json(404, {"error": "no snapshot yet"})
                 return self._json(200, _summary(_latest))
+        if path == "/api/chat":
+            with _lock:
+                viewers = (_latest or {}).get("viewers")
+            stats = _chat_stats(viewers)
+            if stats is None:
+                return self._json(404, {"error": "no stream tracked yet"})
+            return self._json(200, stats)
         if path == "/api/stream":
             return self._sse()
         self._json(404, {"error": "not found"})
@@ -277,6 +339,7 @@ class Handler(BaseHTTPRequestHandler):
             global _latest, _updated_at
             _latest = payload
             _updated_at = when
+        _track_chat(payload)
         _broadcast({"updated_at": when, **payload})
         self._json(200, {"ok": True, "updated_at": when})
 

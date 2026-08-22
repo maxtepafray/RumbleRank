@@ -700,3 +700,23 @@ footer code { color: var(--ink); }
   line-height: 1;
   vertical-align: baseline;
 }
+
+.chat-live { margin-top: 22px; }
+
+.chat-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.chat-head h3 { margin: 0; font-size: 18px; }
+
+.chat-head p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.chat-live .stats { margin-top: 10px; }

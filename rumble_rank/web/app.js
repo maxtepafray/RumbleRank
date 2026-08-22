@@ -356,6 +356,13 @@
     const likes = html.match(/data-js="rumbles_up_votes">\s*([^<]+)/i);
     const dislikes = html.match(/data-js="rumbles_down_votes">\s*([^<]+)/i);
     const thumb = pickThumbnail(html);
+    /* RumbleChat("https://web7.rumble.com/chat/api", "…", 443066798, …) — the
+     * chat host and id the page's own chat widget uses. The id has matched
+     * video_id on every stream seen, but it is passed separately, so read it
+     * rather than assume. Args are newline-and-tab separated in the page. */
+    const chat = html.match(
+      /RumbleChat\(\s*["']([^"']+)["']\s*,\s*["'][^"']*["']\s*,\s*(\d+)/i
+    );
 
     let primary = null;
     let primarySlug = null;
@@ -391,6 +398,8 @@
         : null,
       likes: likes ? parseHumanNumber(likes[1]) : null,
       dislikes: dislikes ? parseHumanNumber(dislikes[1]) : null,
+      chat_id: chat ? Number(chat[2]) : videoId ? Number(videoId[1]) : null,
+      chat_api: chat ? chat[1] : null,
       primary_category: primary,
       primary_category_slug: primarySlug,
       secondary_category: secondary,
@@ -1269,6 +1278,13 @@
           </article>
           <p class="estimate-note" data-rr="estimate" hidden></p>
           <ul class="stats" data-rr="stats"></ul>
+          <section class="chat-live" data-rr="chatWrap" hidden>
+            <div class="chat-head">
+              <h3>Chat activity</h3>
+              <p data-rr="chatNote"></p>
+            </div>
+            <ul class="stats" data-rr="chatStats"></ul>
+          </section>
           <section class="charts">
             <div class="charts-head">
               <h3>Viewer and like mix</h3>
@@ -1312,6 +1328,7 @@
     const autoEvery = $("autoEvery");
     const publishBox = $("publish");
     const noPicksBox = $("noPicks");
+    const chatWrap = $("chatWrap");
     const apiDot = $("apiDot");
     const apiLabel = $("apiLabel");
     let rawPayload = null;
@@ -1321,6 +1338,7 @@
     let ranking = false;
     let autoTimer = null;
     let nextAutoAt = null;
+    let chatTimer = null;
 
     function storageGet(key, fallback) {
       try {
@@ -1751,6 +1769,92 @@
       return noPicksBox && noPicksBox.checked ? withoutEditorPicks(data) : data;
     }
 
+    /* Chat activity comes from the local server, not from here: Rumble's chat
+     * SSE endpoint answers 403 to any Origin that is not rumble.com, so the
+     * connection is held in server.py and this just reads the running tally. */
+    const CHAT_POLL_MS = 10_000;
+
+    function stopChatPolling() {
+      if (chatTimer) {
+        clearTimeout(chatTimer);
+        chatTimer = null;
+      }
+    }
+
+    function startChatPolling() {
+      stopChatPolling();
+      if (!chatWrap) return;
+      pollChat();
+    }
+
+    async function pollChat() {
+      if (!chatWrap) return;
+      let stats = null;
+      try {
+        const res = await fetch(`${localApiBase()}/api/chat`);
+        if (res.ok) stats = await res.json();
+        else if (res.status !== 404) throw new Error(`HTTP ${res.status}`);
+      } catch {
+        stats = null;
+      }
+      renderChat(stats);
+      chatTimer = setTimeout(pollChat, CHAT_POLL_MS);
+    }
+
+    function renderChat(stats) {
+      if (!chatWrap) return;
+      const host = $("chatStats");
+      const note = $("chatNote");
+      const publishing = !publishBox || publishBox.checked;
+      if (!stats) {
+        /* No server, or it has not been told which stream to follow yet. Worth
+         * saying out loud in the extension and bookmarklet, where chat cannot
+         * be measured at all. */
+        chatWrap.hidden = !publishing || !lastPayload;
+        if (!chatWrap.hidden) {
+          host.innerHTML = "";
+          note.textContent = asLocalApp()
+            ? "Waiting for the local server to pick up this stream…"
+            : "Needs the local app running — Rumble's chat feed refuses browser connections from anywhere but rumble.com.";
+        }
+        return;
+      }
+      chatWrap.hidden = false;
+      const mins = Math.round((stats.window_seconds || 300) / 60);
+      const items = [
+        [`Active chatters · ${mins} min`, fmt(stats.active_chatters)],
+        [
+          "Chatters / 1k viewers",
+          stats.chatters_per_1k_viewers == null
+            ? "—"
+            : String(stats.chatters_per_1k_viewers),
+        ],
+        ["Messages / min", String(stats.messages_per_minute ?? 0)],
+        [
+          "Chatters this session",
+          `${fmt(stats.session_chatters)} · ${fmt(stats.session_messages)} msgs`,
+        ],
+      ];
+      host.innerHTML = items
+        .map(
+          ([label, value]) =>
+            `<li><span class="label">${escapeHtml(label)}</span><span class="value">${escapeHtml(value)}</span></li>`
+        )
+        .join("");
+      const bits = [];
+      if (stats.error) bits.push(`Chat feed: ${stats.error}. Retrying.`);
+      else if (!stats.connected) bits.push("Connecting to the chat feed…");
+      if (stats.warming_up) {
+        bits.push(
+          `Filling the ${mins}-minute window — tracking for ${Math.round(stats.tracked_seconds || 0)}s so far.`
+        );
+      }
+      if (!bits.length && stats.last_message_at) {
+        bits.push(`Last message ${new Date(stats.last_message_at).toLocaleTimeString()}.`);
+      }
+      note.textContent = bits.join(" ");
+    }
+
     function renderResult(data, keepBoard) {
       lastPayload = data;
       resultEl.hidden = false;
@@ -1842,6 +1946,7 @@
         /* The API always gets the unfiltered scan — the toggle is a way of
          * looking at this rank, not a different rank to publish. */
         publishSnapshot(data);
+        startChatPolling();
       } catch (err) {
         if (!quick) resultEl.hidden = true;
         showStatus(err.message || String(err));
