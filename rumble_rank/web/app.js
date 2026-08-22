@@ -1226,16 +1226,38 @@
       }
     }
 
-    function rowHtml(row) {
+    function pickKeys(data) {
+      const keys = new Set();
+      const list = (data.editor_picks && data.editor_picks.catalog) || [];
+      for (const card of list) {
+        if (card.video_id) keys.add(`v:${card.video_id}`);
+        if (card.slug) keys.add(`s:${card.slug}`);
+        if (card.channel_url) keys.add(`c:${card.channel_url.toLowerCase()}`);
+      }
+      return keys;
+    }
+
+    function isEditorPick(row, keys) {
+      if (!keys || !keys.size) return false;
+      if (row.video_id && keys.has(`v:${row.video_id}`)) return true;
+      if (row.slug && keys.has(`s:${row.slug}`)) return true;
+      if (row.channel_url && keys.has(`c:${row.channel_url.toLowerCase()}`)) return true;
+      return false;
+    }
+
+    function rowHtml(row, keys) {
       const thumb = row.thumbnail
         ? `<img src="${row.thumbnail}" alt="" referrerpolicy="no-referrer">`
         : `<span class="thumb-gap"></span>`;
+      const crown = isEditorPick(row, keys)
+        ? `<span class="crown" title="Editor Pick" role="img" aria-label="Editor Pick">👑</span> `
+        : "";
       return `<li class="${row.is_target ? "target" : ""}">
         <span class="pos">#${row.rank}</span>
         ${thumb}
         <a class="who" href="${row.url || "#"}" target="_blank" rel="noopener">
           <strong>${escapeHtml(row.title || "Untitled")}</strong>
-          <span>${escapeHtml(row.channel_name || "Unknown channel")}</span>
+          <span>${crown}${escapeHtml(row.channel_name || "Unknown channel")}</span>
         </a>
         <span class="metrics">
           <span class="viewers">${fmt(row.watching_now)}</span>
@@ -1302,7 +1324,9 @@
           })
         );
       }
-      boardEl.innerHTML = rows.map(rowHtml).join("") || "<li>No nearby streams.</li>";
+      const keys = pickKeys(data);
+      boardEl.innerHTML =
+        rows.map((row) => rowHtml(row, keys)).join("") || "<li>No nearby streams.</li>";
       toggleAll.textContent = showAll ? "Show neighborhood" : "Show full leaderboard";
     }
 

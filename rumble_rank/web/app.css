@@ -694,3 +694,9 @@ footer code { color: var(--ink); }
   color: var(--muted);
   opacity: 0.7;
 }
+
+.board .crown {
+  font-size: 12px;
+  line-height: 1;
+  vertical-align: baseline;
+}
