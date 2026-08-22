@@ -23,5 +23,8 @@ pause
 exit /b 1
 
 :run
+rem Keep the working directory off sys.path so a stray rumble_rank/ folder
+rem cannot shadow the real package.
+set PYTHONSAFEPATH=1
 %PY% -m rumble_rank %*
 if errorlevel 1 pause
