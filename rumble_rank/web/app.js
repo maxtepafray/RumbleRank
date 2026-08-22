@@ -1103,6 +1103,86 @@
     return out;
   }
 
+  /* Hand-rolled SVG: two series on one time axis, viewers filled against the
+   * left scale and rank plotted against an inverted right scale. */
+  function historySvg(points) {
+    const W = 720;
+    const H = 220;
+    const pad = { t: 14, r: 44, b: 22, l: 46 };
+    const plotW = W - pad.l - pad.r;
+    const plotH = H - pad.t - pad.b;
+    const t0 = points[0].t;
+    const t1 = points[points.length - 1].t;
+    const span = Math.max(1, t1 - t0);
+    const x = (t) => pad.l + ((t - t0) / span) * plotW;
+
+    const viewers = points.filter((p) => p.v != null);
+    const vMax = Math.max(1, ...viewers.map((p) => p.v));
+    const vy = (v) => pad.t + plotH - (v / vMax) * plotH;
+
+    const ranks = points.filter((p) => p.r != null);
+    const best = ranks.length ? Math.min(...ranks.map((p) => p.r)) : 1;
+    const worst = ranks.length ? Math.max(...ranks.map((p) => p.r)) : 1;
+    const rSpan = Math.max(1, worst - best);
+    const ry = (r) => pad.t + ((r - best) / rSpan) * plotH;
+
+    const grid = [0, 0.5, 1]
+      .map((f) => {
+        const y = pad.t + f * plotH;
+        return `<line class="hg" x1="${pad.l}" y1="${y}" x2="${W - pad.r}" y2="${y}"></line>`;
+      })
+      .join("");
+
+    const line = viewers.map((p) => `${x(p.t).toFixed(1)},${vy(p.v).toFixed(1)}`).join(" ");
+    const area = viewers.length
+      ? `<polygon class="hv-fill" points="${x(viewers[0].t).toFixed(1)},${pad.t + plotH} ${line} ${x(viewers[viewers.length - 1].t).toFixed(1)},${pad.t + plotH}"></polygon>`
+      : "";
+    const viewerLine = viewers.length
+      ? `<polyline class="hv-line" points="${line}"></polyline>`
+      : "";
+
+    const rankLine =
+      ranks.length > 1
+        ? `<polyline class="hr-line" points="${ranks.map((p) => `${x(p.t).toFixed(1)},${ry(p.r).toFixed(1)}`).join(" ")}"></polyline>`
+        : "";
+    const rankDots = ranks
+      .map(
+        (p) =>
+          `<circle class="hr-dot" cx="${x(p.t).toFixed(1)}" cy="${ry(p.r).toFixed(1)}" r="3"><title>#${fmt(p.r)}${p.n ? ` of ${fmt(p.n)}` : ""} · ${clockAt(p.t)}${p.v != null ? ` · ${fmt(p.v)} watching` : ""}</title></circle>`
+      )
+      .join("");
+    /* One hover target per viewer sample, invisible but wide enough to hit. */
+    const hover = viewers
+      .map(
+        (p) =>
+          `<circle class="hv-hit" cx="${x(p.t).toFixed(1)}" cy="${vy(p.v).toFixed(1)}" r="6"><title>${fmt(p.v)} watching · ${clockAt(p.t)}${p.c != null ? ` · ${fmt(p.c)} chatting` : ""}</title></circle>`
+      )
+      .join("");
+
+    const labels = [
+      `<text class="ha" x="4" y="${pad.t + 4}">${fmt(vMax)}</text>`,
+      `<text class="ha" x="4" y="${pad.t + plotH}">0</text>`,
+      `<text class="ha ha-r" x="${W - pad.r + 6}" y="${pad.t + 4}">#${fmt(best)}</text>`,
+      ranks.length > 1
+        ? `<text class="ha ha-r" x="${W - pad.r + 6}" y="${pad.t + plotH}">#${fmt(worst)}</text>`
+        : "",
+      `<text class="ha" x="${pad.l}" y="${H - 6}">${clockAt(t0)}</text>`,
+      `<text class="ha ha-end" x="${W - pad.r}" y="${H - 6}">${clockAt(t1)}</text>`,
+    ].join("");
+
+    return `<svg viewBox="0 0 ${W} ${H}" class="hchart" role="img" aria-label="Viewers and rank over time">
+      ${grid}${area}${viewerLine}${rankLine}${rankDots}${hover}${labels}
+    </svg>
+    <p class="hlegend"><span class="key hv"></span>Watching now<span class="key hr"></span>Global rank (right, #1 at top)</p>`;
+  }
+
+  function clockAt(epoch) {
+    return new Date(epoch * 1000).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+
   function audienceShare(catalog, mine, field) {
     return audienceShareField(catalog, mine, field || "watching_now");
   }
@@ -1297,6 +1377,14 @@
             </div>
             <ul class="stats" data-rr="chatStats"></ul>
           </section>
+          <section class="history" data-rr="historyWrap" hidden>
+            <div class="charts-head">
+              <h3>Over this stream</h3>
+              <p data-rr="historyNote"></p>
+            </div>
+            <div class="history-controls" data-rr="historyRange"></div>
+            <div class="history-chart" data-rr="historyChart"></div>
+          </section>
           <section class="charts">
             <div class="charts-head">
               <h3>Viewer and like mix</h3>
@@ -1341,6 +1429,7 @@
     const publishBox = $("publish");
     const noPicksBox = $("noPicks");
     const chatWrap = $("chatWrap");
+    const historyWrap = $("historyWrap");
     const apiDot = $("apiDot");
     const apiLabel = $("apiLabel");
     let rawPayload = null;
@@ -1351,6 +1440,8 @@
     let autoTimer = null;
     let nextAutoAt = null;
     let chatTimer = null;
+    let historyTimer = null;
+    let historyMinutes = 0;
 
     function storageGet(key, fallback) {
       try {
@@ -1892,6 +1983,99 @@
       note.textContent = bits.join(" ");
     }
 
+    /* The stream's own timeline, drawn from what the server has been sampling.
+     * Viewers are dense (every 30s, with or without a browser open); rank is
+     * sparse because it costs a catalog walk, so it is drawn as marked points
+     * on its own inverted scale — #1 at the top, where being first belongs. */
+    const HISTORY_POLL_MS = 30_000;
+    const HISTORY_RANGES = [
+      { label: "15m", minutes: 15 },
+      { label: "1h", minutes: 60 },
+      { label: "6h", minutes: 360 },
+      { label: "All", minutes: 0 },
+    ];
+
+    function stopHistoryPolling() {
+      if (historyTimer) {
+        clearTimeout(historyTimer);
+        historyTimer = null;
+      }
+    }
+
+    function startHistoryPolling() {
+      stopHistoryPolling();
+      if (!historyWrap) return;
+      pollHistory();
+    }
+
+    async function pollHistory() {
+      if (!historyWrap) return;
+      let series = null;
+      try {
+        const id = lastPayload && lastPayload.stream && lastPayload.stream.video_id;
+        const query = `points=400${historyMinutes ? `&minutes=${historyMinutes}` : ""}${id ? `&video_id=${id}` : ""}`;
+        const res = await fetch(`${localApiBase()}/api/history?${query}`);
+        if (res.ok) series = await res.json();
+      } catch {
+        series = null;
+      }
+      renderHistory(series);
+      historyTimer = setTimeout(pollHistory, HISTORY_POLL_MS);
+    }
+
+    function renderRangeButtons() {
+      const host = $("historyRange");
+      if (!host) return;
+      host.innerHTML = HISTORY_RANGES.map(
+        (r) =>
+          `<button type="button" class="tab-btn${r.minutes === historyMinutes ? " active" : ""}" data-minutes="${r.minutes}">${r.label}</button>`
+      ).join("");
+      host.querySelectorAll("[data-minutes]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          historyMinutes = Number(btn.getAttribute("data-minutes")) || 0;
+          renderRangeButtons();
+          pollHistory();
+        });
+      });
+    }
+
+    function renderHistory(series) {
+      if (!historyWrap) return;
+      const note = $("historyNote");
+      const chart = $("historyChart");
+      if (!series) {
+        historyWrap.hidden = !lastPayload;
+        if (!historyWrap.hidden) {
+          chart.innerHTML = "";
+          note.textContent = isFull()
+            ? "Waiting for the local server to start sampling this stream…"
+            : "A timeline is a Full feature — it needs the local app sampling in the background.";
+        }
+        return;
+      }
+      historyWrap.hidden = false;
+      const points = series.points || [];
+      if (points.length < 2) {
+        chart.innerHTML = "";
+        note.textContent = `Collecting — the timeline fills in every ${Math.round((series.sample_seconds || 30))}s.`;
+        return;
+      }
+      chart.innerHTML = historySvg(points);
+      const viewers = points.filter((p) => p.v != null);
+      const ranks = points.filter((p) => p.r != null);
+      const span = Math.round((points[points.length - 1].t - points[0].t) / 60);
+      const bits = [`${fmt(points.length)} samples over ${span < 60 ? `${span} min` : `${(span / 60).toFixed(1)} h`}`];
+      if (viewers.length) {
+        const vs = viewers.map((p) => p.v);
+        bits.push(`peak ${fmt(Math.max(...vs))} watching`);
+      }
+      if (ranks.length) {
+        bits.push(`best #${Math.min(...ranks.map((p) => p.r))} global`);
+      }
+      if (!series.persisted) bits.push("not being saved to disk");
+      note.textContent = bits.join(" · ");
+    }
+
     function renderResult(data, keepBoard) {
       lastPayload = data;
       resultEl.hidden = false;
@@ -1984,6 +2168,8 @@
          * looking at this rank, not a different rank to publish. */
         publishSnapshot(data);
         startChatPolling();
+        renderRangeButtons();
+        startHistoryPolling();
       } catch (err) {
         if (!quick) resultEl.hidden = true;
         showStatus(err.message || String(err));
@@ -2175,6 +2361,7 @@
     canReadCatalog,
     clearCache,
     edition,
+    historySvg,
     withoutEditorPicks,
     onRumble,
     asExtension,

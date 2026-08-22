@@ -733,3 +733,57 @@ footer code { color: var(--ink); }
 }
 
 .chat-live .stats { margin-top: 10px; }
+
+/* Stream timeline — viewers against the left scale, rank against an inverted
+   right scale so #1 sits at the top. */
+.history { margin-top: 26px; }
+
+.history-controls {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 10px 0;
+}
+
+.history-chart {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--card);
+  padding: 10px 12px 4px;
+}
+
+.hchart {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.hchart .hg { stroke: var(--line); stroke-width: 1; }
+.hchart .hv-fill { fill: var(--accent); opacity: 0.14; }
+.hchart .hv-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; }
+.hchart .hr-line { fill: none; stroke: #7cc4ff; stroke-width: 1.5; stroke-dasharray: 4 3; }
+.hchart .hr-dot { fill: #7cc4ff; }
+.hchart .hv-hit { fill: transparent; }
+.hchart .ha { fill: var(--muted); font-size: 11px; }
+.hchart .ha-r { fill: #7cc4ff; }
+.hchart .ha-end { text-anchor: end; }
+
+.hlegend {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 2px 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.hlegend .key {
+  width: 12px;
+  height: 3px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.hlegend .key.hv { background: var(--accent); }
+.hlegend .key.hr { background: #7cc4ff; margin-left: 12px; }

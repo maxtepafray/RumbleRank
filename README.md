@@ -33,6 +33,7 @@ page is *allowed* to do without a server behind it.
 | Reads Rumble directly (no proxy) | ✅ | — |
 | Local JSON API + SSE for OBS | with Full running | ✅ |
 | **Chat activity** — active chatters, engagement | — | ✅ |
+| **Stream timeline** — viewers and rank over time | — | ✅ |
 | To install | load unpacked / drag a bookmarklet | download a build |
 
 Chat is the one hard split: Rumble's chat feed answers 403 to any browser
@@ -128,6 +129,8 @@ rumble-rank [--host HOST] [--port PORT] [--no-browser] [--quiet] [--version]
 9. Measures **chat activity** for the tracked stream: distinct people posting in a
    rolling 5-minute window, chat engagement (that window's chatters as a percent
    of viewers), messages per minute, and session totals.
+10. Keeps a **timeline** of the tracked stream — viewers and chat sampled every
+    30 seconds, rank recorded on every rank — and charts it.
 
 Tick **Rank without Editor Picks** to drop Rumble's promoted streams from the
 comparison: every rank, count, percentile, share and chart is recomputed from the
