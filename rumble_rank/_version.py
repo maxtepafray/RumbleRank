@@ -24,8 +24,10 @@ from pathlib import Path
 
 from rumble_rank import __version__
 
-#: Tags this project cuts releases from look like v0.9.1.
-TAG_GLOB = "v[0-9]*"
+#: Release tags, both spellings the repo has used — v0.8 and 0.9. Matching
+#: both keeps describe anchored to the newest release rather than skipping
+#: back to whichever tag happens to fit one pattern.
+TAG_GLOBS = ("v[0-9]*", "[0-9]*")
 GIT_TIMEOUT = 3
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -72,7 +74,8 @@ def describe() -> str | None:
     ``--always`` keeps this useful in a clone with no tags: a bare short hash
     still identifies the commit.
     """
-    return _git("describe", "--tags", "--always", "--dirty", "--match", TAG_GLOB)
+    match = [arg for glob in TAG_GLOBS for arg in ("--match", glob)]
+    return _git("describe", "--tags", "--always", "--dirty", *match)
 
 
 def commit() -> str | None:
