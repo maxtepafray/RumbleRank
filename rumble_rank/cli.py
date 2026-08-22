@@ -11,7 +11,8 @@ import threading
 import webbrowser
 
 from rumble_rank import APP_NAME, __version__
-from rumble_rank.server import DEFAULT_HOST, DEFAULT_PORT, build_server
+from rumble_rank.history import default_dir
+from rumble_rank.server import DEFAULT_HOST, DEFAULT_PORT, build_server, stop_history
 
 
 def _env_int(name: str, fallback: int) -> int:
@@ -45,6 +46,17 @@ def _parser() -> argparse.ArgumentParser:
         dest="browser",
         action="store_false",
         help="do not open a browser tab on start (implied when not on a desktop)",
+    )
+    p.add_argument(
+        "--no-history",
+        dest="history",
+        action="store_false",
+        help="do not record or store a timeline for the tracked stream",
+    )
+    p.add_argument(
+        "--history-dir",
+        default=os.environ.get("RUMBLE_RANK_HISTORY_DIR"),
+        help=f"where timelines are stored (default: {default_dir()})",
     )
     p.add_argument(
         "--quiet",
@@ -85,7 +97,13 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
 
     try:
-        httpd = build_server(args.host, args.port, quiet=args.quiet)
+        httpd = build_server(
+            args.host,
+            args.port,
+            quiet=args.quiet,
+            history=args.history,
+            history_dir=args.history_dir,
+        )
     except OSError as exc:
         if exc.errno == errno.EADDRINUSE:
             print(
@@ -104,6 +122,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"{APP_NAME} {__version__}")
     print(f"  app  {url}")
     print(f"  api  {url}api/summary  {url}api/latest  {url}api/stream")
+    if args.history:
+        print(f"  data  {args.history_dir or default_dir()}")
     print("  stop  Ctrl+C")
 
     if args.browser and not _headless():
@@ -126,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        stop_history()
         httpd.server_close()
 
     print("\nStopped.")

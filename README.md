@@ -152,6 +152,7 @@ The app serves a read-only API on the same port — useful for OBS overlays, bot
 | `GET` | `/api/latest` | The full last payload, including catalog arrays. |
 | `GET` | `/api/summary` | Ranks, shares, likes, chat activity — no catalog arrays. |
 | `GET` | `/api/chat` | Live chat activity for the tracked stream. |
+| `GET` | `/api/history` | Viewers, rank and chat over time for one stream. |
 | `GET` | `/api/stream` | SSE: one `event: rank` JSON object per ingest. |
 | `POST` | `/api/ingest` | Ranker only, localhost only. |
 
@@ -204,6 +205,40 @@ One stream is followed at a time: ranking another moves the watcher, which
 resets the counters. `warming_up` is true until the 5-minute window is genuinely
 covered; the feed replays roughly 50 recent messages on connect, so a busy chat
 fills in immediately and a quiet one takes the full five minutes.
+
+### Stream timeline
+
+Full samples the tracked stream in the background and charts where it has been,
+not just where it is:
+
+```bash
+curl -s "http://127.0.0.1:8765/api/history?minutes=60&points=400"
+```
+
+```json
+{ "video_id": "443990646", "count": 4, "sample_seconds": 30, "persisted": true,
+  "points": [ {"t": 1787436128, "v": 1780, "r": 1, "n": 1200, "l": 40},
+              {"t": 1787436155, "v": 1774, "e": 1.69, "c": 30, "m": 15.2} ] }
+```
+
+Two cadences, because the two numbers cost very different amounts. Viewers (`v`)
+and chat (`c`, `e`, `m`) are cheap, so a sampler takes them every 30 seconds
+whether or not a browser is open — leave the app running and the curve keeps
+filling in. Rank (`r`, with `n` the catalog size and `cr` the per-category ranks)
+costs a full catalog walk, so it is only recorded when you rank. **A point with
+no `r` means rank was not measured then, not that the stream fell off the
+chart** — the UI draws rank as marked points on their own inverted axis, #1 at
+the top.
+
+Points are appended to one JSONL file per stream under the data directory shown
+at startup (override with `--history-dir` or `RUMBLE_RANK_HISTORY_DIR`), so a
+24/7 stream keeps its curve across restarts. Retention is 7 days or 20,000
+points per stream, whichever comes first, and the 60 most recent streams. Pass
+`--no-history` to record nothing and write nothing.
+
+Query it with `minutes=` (a rolling window), `since=` (an epoch), `points=` (a
+cap — the series is thinned to fit, always keeping every rank point) and
+`video_id=` (defaults to the tracked stream).
 
 ### Run it as a background service
 

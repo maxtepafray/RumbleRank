@@ -11,6 +11,7 @@ snapshots for GET /api/latest and GET /api/stream.
   GET  /api/latest
   GET  /api/summary
   GET  /api/chat        live chat activity for the tracked stream
+  GET  /api/history     viewers, rank and chat over time for one stream
   GET  /api/stream      SSE
   POST /api/ingest
 
@@ -34,6 +35,7 @@ from urllib.parse import parse_qs, urlparse
 from rumble_rank import APP_NAME, __version__
 from rumble_rank._version import version_info
 from rumble_rank.chat import ChatWatcher
+from rumble_rank.history import HistoryStore, Sampler
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -65,6 +67,78 @@ _clients: list = []
 #: At most one chat watcher runs, following whichever stream was ranked last.
 _chat_lock = threading.Lock()
 _chat: ChatWatcher | None = None
+#: History: one store for every stream ever tracked, one sampler thread that
+#: follows the current one. Both are created by build_server so that tests and
+#: embedders can point them somewhere else, or switch them off entirely.
+_history: HistoryStore | None = None
+_sampler: Sampler | None = None
+
+
+def history_store() -> HistoryStore | None:
+    return _history
+
+
+def start_history(directory=None, *, persist: bool = True, every: int = None) -> HistoryStore:
+    """Create the store and start the sampler. Idempotent."""
+    global _history, _sampler
+    if _history is None:
+        _history = HistoryStore(directory, persist=persist)
+    if _sampler is None:
+        kwargs = {"chat_stats": lambda: _chat_stats(_latest_viewers())}
+        if every:
+            kwargs["every"] = every
+        _sampler = Sampler(_history, **kwargs)
+        _sampler.start()
+    return _history
+
+
+def stop_history() -> None:
+    global _sampler
+    if _sampler is not None:
+        _sampler.stop()
+        _sampler = None
+
+
+def _latest_viewers() -> object:
+    with _lock:
+        return (_latest or {}).get("viewers")
+
+
+def _record_snapshot(payload: dict) -> None:
+    """Put a ranked snapshot on the timeline.
+
+    This is the only place rank reaches the history: it costs a full catalog
+    walk, so it is recorded when the ranker offers one rather than sampled.
+    """
+    if _history is None:
+        return
+    stream = payload.get("stream") or {}
+    video_id = stream.get("video_id")
+    if video_id is None:
+        return
+    cats = {}
+    for cat in payload.get("category_ranks") or []:
+        if cat.get("slug") and cat.get("rank") is not None:
+            cats[cat["slug"]] = cat["rank"]
+    chat = _chat_stats(payload.get("viewers")) or {}
+    # A watcher that has not connected yet reports zeros; recording those would
+    # draw a chat outage at the start of every stream that never happened.
+    if not chat.get("connected"):
+        chat = {}
+    _history.record(
+        video_id,
+        {
+            "t": payload.get("fetched_at"),
+            "v": payload.get("viewers"),
+            "r": payload.get("rank"),
+            "n": payload.get("catalog_size"),
+            "l": stream.get("likes"),
+            "e": chat.get("engagement_percent"),
+            "c": chat.get("active_chatters"),
+            "m": chat.get("messages_per_minute"),
+            "cr": cats,
+        },
+    )
 
 
 def _track_chat(payload: dict) -> None:
@@ -286,9 +360,46 @@ class Handler(BaseHTTPRequestHandler):
             if stats is None:
                 return self._json(404, {"error": "no stream tracked yet"})
             return self._json(200, stats)
+        if path == "/api/history":
+            return self._history(parsed)
         if path == "/api/stream":
             return self._sse()
         self._json(404, {"error": "not found"})
+
+    def _history(self, parsed) -> None:
+        if _history is None:
+            return self._json(404, {"error": "history is off"})
+        query = parse_qs(parsed.query)
+        video_id = (query.get("video_id") or [""])[0].strip()
+        if not video_id:
+            with _lock:
+                video_id = str(((_latest or {}).get("stream") or {}).get("video_id") or "")
+        if not video_id:
+            return self._json(404, {"error": "no stream tracked yet"})
+
+        def number(name: str, fallback):
+            try:
+                return float((query.get(name) or [""])[0])
+            except (TypeError, ValueError):
+                return fallback
+
+        window = number("minutes", 0)
+        since = number("since", 0) or (time.time() - window * 60 if window else 0)
+        points = _history.series(
+            video_id, since=since or None, limit=int(number("points", 600)) or None
+        )
+        self._json(
+            200,
+            {
+                "video_id": video_id,
+                "points": points,
+                "count": len(points),
+                "sample_seconds": _sampler.every if _sampler else None,
+                "persisted": bool(_history and not _history.disabled),
+                "first_at": points[0]["t"] if points else None,
+                "last_at": points[-1]["t"] if points else None,
+            },
+        )
 
     def _static(self, name: str) -> None:
         file_path = (WEB_ROOT / name).resolve()
@@ -341,6 +452,9 @@ class Handler(BaseHTTPRequestHandler):
             _latest = payload
             _updated_at = when
         _track_chat(payload)
+        _record_snapshot(payload)
+        if _sampler is not None:
+            _sampler.track((payload.get("stream") or {}).get("video_id"))
         _broadcast({"updated_at": when, **payload})
         self._json(200, {"ok": True, "updated_at": when})
 
@@ -373,12 +487,19 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def build_server(
-    host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, *, quiet: bool = False
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    *,
+    quiet: bool = False,
+    history: bool = True,
+    history_dir=None,
 ) -> ThreadingHTTPServer:
     """Bind and return the server. Raises OSError if the port is unavailable."""
     handler = type("Handler", (Handler,), {"quiet": quiet})
     httpd = ThreadingHTTPServer((host, port), handler)
     httpd.daemon_threads = True
+    if history:
+        start_history(history_dir)
     return httpd
 
 
