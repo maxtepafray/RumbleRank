@@ -188,6 +188,18 @@
     );
   }
 
+  /* Two editions, told apart by where the code is running rather than by a
+   * build flag: Full is the local app (it proxies Rumble, serves the JSON API
+   * and holds the chat connection), Lite is the extension or the bookmarklet —
+   * same ranking, no server-side features. */
+  function edition() {
+    return asLocalApp() ? "Full" : "Lite";
+  }
+
+  function isFull() {
+    return asLocalApp();
+  }
+
   function asLocalApp() {
     return (
       typeof location !== "undefined" &&
@@ -1222,7 +1234,7 @@
           <div class="brand">
             <span class="mark" aria-hidden="true">${MARK_SVG}</span>
             <div>
-              <p class="eyebrow">Rumble Rank</p>
+              <p class="eyebrow">Rumble Rank <span class="edition">${edition()}</span></p>
               <h1>Rank a livestream</h1>
             </div>
           </div>
@@ -1306,7 +1318,7 @@
         <footer>
           <p>Official Live Stream API is creator-only (<code>/-livestream-api/get-data</code>). Global rank uses <code>/browse/live</code>; category rank uses <code>/category/…</code> live grids.</p>
           <p>On a Rumble tab, use the <a data-rr="bookmark" href="#">Rank on Rumble</a> bookmarklet.</p>
-          <p class="version">Rumble Rank v${VERSION} — not affiliated with Rumble.</p>
+          <p class="version">Rumble Rank ${edition()} v${VERSION} — not affiliated with Rumble.</p>
         </footer>
       </div>`;
   }
@@ -1773,6 +1785,11 @@
      * SSE endpoint answers 403 to any Origin that is not rumble.com, so the
      * connection is held in server.py and this just reads the running tally. */
     const CHAT_POLL_MS = 10_000;
+    /* Lite has no server to ask, and Full may not be running yet, so a failed
+     * read backs off instead of retrying at full rate forever. A success drops
+     * straight back to the live cadence. */
+    const CHAT_POLL_MAX_MS = 60_000;
+    let chatEvery = CHAT_POLL_MS;
 
     function stopChatPolling() {
       if (chatTimer) {
@@ -1784,21 +1801,27 @@
     function startChatPolling() {
       stopChatPolling();
       if (!chatWrap) return;
+      chatEvery = CHAT_POLL_MS;
       pollChat();
     }
 
     async function pollChat() {
       if (!chatWrap) return;
       let stats = null;
+      let reachable = false;
       try {
         const res = await fetch(`${localApiBase()}/api/chat`);
+        reachable = true;
         if (res.ok) stats = await res.json();
         else if (res.status !== 404) throw new Error(`HTTP ${res.status}`);
       } catch {
         stats = null;
       }
+      chatEvery = reachable
+        ? CHAT_POLL_MS
+        : Math.min(CHAT_POLL_MAX_MS, chatEvery * 2);
       renderChat(stats);
-      chatTimer = setTimeout(pollChat, CHAT_POLL_MS);
+      chatTimer = setTimeout(pollChat, chatEvery);
     }
 
     function renderChat(stats) {
@@ -1813,9 +1836,9 @@
         chatWrap.hidden = !publishing || !lastPayload;
         if (!chatWrap.hidden) {
           host.innerHTML = "";
-          note.textContent = asLocalApp()
+          note.textContent = isFull()
             ? "Waiting for the local server to pick up this stream…"
-            : "Needs the local app running — Rumble's chat feed refuses browser connections from anywhere but rumble.com.";
+            : "Chat activity is a Full feature — Rumble's chat feed refuses browser connections from anywhere but rumble.com, so it needs the local app holding the connection.";
         }
         return;
       }
@@ -2137,6 +2160,7 @@
     audienceShare,
     canReadCatalog,
     clearCache,
+    edition,
     withoutEditorPicks,
     onRumble,
     asExtension,

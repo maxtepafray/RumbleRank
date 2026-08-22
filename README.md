@@ -6,9 +6,10 @@
 
 **Paste a Rumble livestream URL. Find out where it ranks among every stream that is live right now.**
 
-Global rank · category rank · like rank · viewer-mix charts · a local JSON API for OBS
+Global rank · category rank · like rank · viewer-mix charts · chat activity · a local JSON API for OBS
 
-Self-contained builds for Linux and Windows — no Python install required
+**Full** — self-contained app for Linux and Windows, no Python install required
+**Lite** — browser extension or bookmarklet, nothing to run
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-c6f04d.svg)](LICENSE)
 ![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-c6f04d.svg)
@@ -18,7 +19,32 @@ Self-contained builds for Linux and Windows — no Python install required
 
 ---
 
-## Install
+## Two editions
+
+Both rank exactly the same way, off the same public pages. They differ in what a
+page is *allowed* to do without a server behind it.
+
+| | **Lite** — extension / bookmarklet | **Full** — the app |
+| --- | :---: | :---: |
+| Global, category and like ranks | ✅ | ✅ |
+| Viewer and like mix charts | ✅ | ✅ |
+| Editor Picks: crowns, comparison, rank-without | ✅ | ✅ |
+| Cached scans across reloads | ✅ | ✅ |
+| Reads Rumble directly (no proxy) | ✅ | — |
+| Local JSON API + SSE for OBS | with Full running | ✅ |
+| **Chat activity** — active chatters, rate | — | ✅ |
+| To install | load unpacked / drag a bookmarklet | download a build |
+
+Chat is the one hard split: Rumble's chat feed answers 403 to any browser
+`Origin` that is not rumble.com, so only a server can hold that connection. Lite
+says so in place of the chat panel rather than hiding it.
+
+The running app tells you which edition it is — a **Lite** or **Full** badge sits
+beside the title and in the footer.
+
+---
+
+## Install Full
 
 ### Linux — AppImage
 
@@ -174,11 +200,10 @@ systemctl --user enable --now rumble-rank
 
 ---
 
-## Browser extension and bookmarklet
+## Install Lite — extension and bookmarklet
 
-The local app is the easy path — it proxies Rumble for you, so nothing else is
-needed. The extension and bookmarklet exist because they can read Rumble
-directly, without a running server.
+Full is the easy path — it proxies Rumble for you, so nothing else is needed.
+Lite exists because it can read Rumble directly, without a running server.
 
 <details>
 <summary><strong>Load as an unpacked Chrome extension</strong></summary>
@@ -196,9 +221,10 @@ After changing files, hit the reload arrow on `chrome://extensions`, then reopen
 Chrome will warn about developer-mode extensions on startup — expected, choose to keep them.
 It will also ask for access to `rumble.com`; ranking cannot fetch the live list without it.
 
-To get the JSON API alongside the extension, start `python3 -m rumble_rank` and
-leave **Publish to local API** ticked in the ranker tab. An extension cannot open
-a port itself.
+To get the JSON API alongside Lite, start `python3 -m rumble_rank` and leave
+**Publish to local API** ticked in the ranker tab. An extension cannot open a
+port itself. Chat activity then follows the tracked stream too, since Full is
+the piece holding that connection.
 
 </details>
 

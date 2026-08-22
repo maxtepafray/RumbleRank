@@ -72,6 +72,19 @@ body > * { position: relative; z-index: 1; }
   color: var(--muted);
 }
 
+/* Which edition is running — Full (local app) or Lite (extension/bookmarklet). */
+.edition {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--accent);
+  letter-spacing: 0.12em;
+  font-size: 10px;
+  vertical-align: 1px;
+}
+
 h1 {
   margin: 2px 0 0;
   font-size: 28px;
