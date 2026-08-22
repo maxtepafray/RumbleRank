@@ -23,6 +23,10 @@
   const WATCHING_NOW = "https://wn0.rumble.com/service.php?name=video.watching-now";
   const EMBED_JS = "https://rumble.com/embedJS/u3/";
   const CATALOG_TTL_MS = 90_000;
+  // Bump the version segment whenever the shape of a cached card changes.
+  const CACHE_PREFIX = "rr:catalog:v1:";
+  // Hard ceiling on a stored scan, even for a quick refresh that skips the TTL.
+  const CACHE_MAX_AGE_MS = 30 * 60_000;
   const LOCAL_API = "http://127.0.0.1:8765";
   const NEIGHBOR_WINDOW = 6;
   const MAX_PAGES = 80;
@@ -32,11 +36,143 @@
   const EMBED_RE =
     /https?:\/\/(?:www\.)?rumble\.com\/embed\/(?:[0-9a-z]+\.)?(v?[0-9a-z]+)/i;
 
-  let catalogCache = null;
-  let catalogAt = 0;
-  const categoryCache = Object.create(null);
-  let picksCache = null;
-  let picksAt = 0;
+  /* Catalog caches. Scans are expensive (up to MAX_PAGES page fetches each), so
+   * every scan is kept in memory *and* mirrored to localStorage — a reload, a
+   * second tab, or the overlay on a Rumble page reuses the last scan instead of
+   * walking the listing again. Entries carry the timestamp of the scan; callers
+   * decide how fresh is fresh enough (CATALOG_TTL_MS for a real rank, any age
+   * up to CACHE_MAX_AGE_MS for a quick viewer-only refresh). */
+  const memCache = Object.create(null);
+  let storeOff = false;
+
+  function cacheArea() {
+    if (storeOff) return null;
+    try {
+      return global.localStorage || null;
+    } catch {
+      storeOff = true;
+      return null;
+    }
+  }
+
+  function cacheDrop(key) {
+    const area = cacheArea();
+    if (!area) return;
+    try {
+      area.removeItem(CACHE_PREFIX + key);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /** Drop expired entries, or every entry we own when `all` is set. */
+  function cachePurge(all) {
+    const area = cacheArea();
+    if (!area) return;
+    const now = Date.now();
+    const doomed = [];
+    try {
+      for (let i = 0; i < area.length; i++) {
+        const full = area.key(i);
+        if (!full || full.indexOf(CACHE_PREFIX) !== 0) continue;
+        if (all) {
+          doomed.push(full);
+          continue;
+        }
+        let at = 0;
+        try {
+          at = Number(JSON.parse(area.getItem(full)).at) || 0;
+        } catch {
+          at = 0;
+        }
+        if (!at || now - at > CACHE_MAX_AGE_MS) doomed.push(full);
+      }
+      for (const full of doomed) area.removeItem(full);
+    } catch {
+      /* a storage that throws mid-walk is a storage we stop trusting */
+      storeOff = true;
+    }
+  }
+
+  function cacheRead(key) {
+    const area = cacheArea();
+    if (!area) return null;
+    let raw;
+    try {
+      raw = area.getItem(CACHE_PREFIX + key);
+    } catch {
+      return null;
+    }
+    if (!raw) return null;
+    let entry = null;
+    try {
+      entry = JSON.parse(raw);
+    } catch {
+      entry = null;
+    }
+    const at = entry && Number(entry.at);
+    if (!entry || !Array.isArray(entry.cards) || !at) {
+      cacheDrop(key);
+      return null;
+    }
+    if (Date.now() - at > CACHE_MAX_AGE_MS) {
+      cacheDrop(key);
+      return null;
+    }
+    return { at, cards: entry.cards };
+  }
+
+  function cacheWrite(key, cards, at) {
+    const area = cacheArea();
+    if (!area) return;
+    const blob = JSON.stringify({ at, cards });
+    try {
+      area.setItem(CACHE_PREFIX + key, blob);
+      return;
+    } catch {
+      /* out of quota — make room and try once more */
+    }
+    cachePurge(true);
+    try {
+      area.setItem(CACHE_PREFIX + key, blob);
+    } catch {
+      /* a catalog this big will never fit here; memory cache only from now on */
+      storeOff = true;
+    }
+  }
+
+  /** Newest entry for `key`, or null when there is none younger than `maxAgeMs`
+   * (pass null to accept any entry inside CACHE_MAX_AGE_MS). */
+  function cacheLookup(key, maxAgeMs) {
+    let hit = memCache[key];
+    if (!hit) {
+      hit = cacheRead(key);
+      if (hit) memCache[key] = hit;
+    }
+    if (!hit) return null;
+    if (maxAgeMs != null && Date.now() - hit.at >= maxAgeMs) return null;
+    return hit;
+  }
+
+  function cacheStash(key, cards) {
+    const at = Date.now();
+    const entry = { at, cards };
+    memCache[key] = entry;
+    cacheWrite(key, cards, at);
+    return entry;
+  }
+
+  /** Forget every cached scan, in memory and on disk. */
+  function clearCache() {
+    for (const key of Object.keys(memCache)) delete memCache[key];
+    cachePurge(true);
+  }
+
+  /** "· 42s old", for the progress line. Blank for a scan seconds fresh. */
+  function cacheAge(entry) {
+    const secs = Math.round((Date.now() - entry.at) / 1000);
+    return secs >= 5 ? ` · ${secs}s old` : "";
+  }
 
   function onRumble() {
     return (
@@ -480,18 +616,16 @@
   }
 
   async function getCatalog(force, onProgress) {
-    const now = Date.now();
-    if (!force && catalogCache && now - catalogAt < CATALOG_TTL_MS) {
+    const hit = force ? null : cacheLookup("catalog", CATALOG_TTL_MS);
+    if (hit) {
       emitProgress(onProgress, {
         phase: "global",
-        label: `Using cached live catalog · ${catalogCache.length} streams`,
+        label: `Using cached live catalog · ${hit.cards.length} streams${cacheAge(hit)}`,
         percent: 68,
       });
-      return catalogCache;
+      return hit.cards;
     }
-    catalogCache = await listLivestreams(onProgress);
-    catalogAt = now;
-    return catalogCache;
+    return cacheStash("catalog", await listLivestreams(onProgress)).cards;
   }
 
   async function listCategoryLivestreams(slug, label, onProgress) {
@@ -586,18 +720,16 @@
   }
 
   async function getEditorPicks(force, onProgress) {
-    const now = Date.now();
-    if (!force && picksCache && now - picksAt < CATALOG_TTL_MS) {
+    const hit = force ? null : cacheLookup("picks", CATALOG_TTL_MS);
+    if (hit) {
       emitProgress(onProgress, {
         phase: "picks",
-        label: `Using cached Editor Picks · ${picksCache.length} live`,
+        label: `Using cached Editor Picks · ${hit.cards.length} live${cacheAge(hit)}`,
         percent: 92,
       });
-      return picksCache;
+      return hit.cards;
     }
-    picksCache = await listEditorPicksLivestreams(onProgress);
-    picksAt = now;
-    return picksCache;
+    return cacheStash("picks", await listEditorPicksLivestreams(onProgress)).cards;
   }
 
   function compareToSet(details, catalog, watching) {
@@ -624,19 +756,17 @@
   }
 
   async function getCategoryCatalog(slug, force, label, onProgress) {
-    const now = Date.now();
-    const hit = categoryCache[slug];
-    if (!force && hit && now - hit.at < CATALOG_TTL_MS) {
+    const key = `cat:${slug}`;
+    const hit = force ? null : cacheLookup(key, CATALOG_TTL_MS);
+    if (hit) {
       emitProgress(onProgress, {
         phase: "category",
-        label: `Using cached ${label || slug} catalog · ${hit.cards.length} streams`,
+        label: `Using cached ${label || slug} catalog · ${hit.cards.length} streams${cacheAge(hit)}`,
         percent: 88,
       });
       return hit.cards;
     }
-    const cards = await listCategoryLivestreams(slug, label, onProgress);
-    categoryCache[slug] = { at: now, cards };
-    return cards;
+    return cacheStash(key, await listCategoryLivestreams(slug, label, onProgress)).cards;
   }
 
   function matchIndex(details, catalog) {
@@ -771,10 +901,8 @@
       }
     } else {
       for (const cat of wanted) {
-        const hit = categoryCache[cat.slug];
-        if (hit && hit.cards && hit.cards.length) {
-          categoryLists.push({ cat, cards: hit.cards });
-        }
+        const hit = cacheLookup(`cat:${cat.slug}`, null);
+        if (hit && hit.cards.length) categoryLists.push({ cat, cards: hit.cards });
       }
     }
 
@@ -785,8 +913,9 @@
       } catch {
         picks = [];
       }
-    } else if (picksCache) {
-      picks = picksCache;
+    } else {
+      const hit = cacheLookup("picks", null);
+      if (hit) picks = hit.cards;
     }
 
     emitProgress(p, {
@@ -1770,6 +1899,7 @@
 
   function boot(opts) {
     opts = opts || {};
+    cachePurge(false);
     if (opts.overlay || (onRumble() && !document.getElementById("rr-app"))) {
       return mountOverlay();
     }
@@ -1793,6 +1923,7 @@
     viewerHistogram,
     audienceShare,
     canReadCatalog,
+    clearCache,
     onRumble,
     asExtension,
   };

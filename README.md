@@ -66,7 +66,9 @@ There are no third-party dependencies — the standard library is all it needs.
 Paste a Rumble watch URL (`https://rumble.com/v….html`) or an embed URL, click **Rank it**.
 
 The first rank takes up to a minute — it walks the entire live catalog. After that,
-results are cached for 90 seconds and **Refetch** is fast.
+results are cached for 90 seconds and **Refetch** is fast. The cache is kept in
+`localStorage`, so a reload or a second tab reuses the last scan instead of walking
+the catalog again; stored scans are discarded after 30 minutes.
 
 ### Options
 
