@@ -778,6 +778,7 @@ footer code { color: var(--ink); }
 .hchart .hv-hit { fill: transparent; }
 .hchart .ha { fill: var(--muted); font-size: 11px; }
 .hchart .ha-r { fill: #7cc4ff; }
+.hchart .ha-into { fill: var(--muted); font-size: 10px; opacity: 0.85; }
 .hchart .ha-end { text-anchor: end; }
 
 .hlegend {
@@ -827,9 +828,17 @@ footer code { color: var(--ink); }
 }
 
 .htip-time {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
   margin: 0 0 4px;
   padding-bottom: 4px;
   border-bottom: 1px solid var(--line);
   color: var(--ink);
   font-weight: 700;
+}
+
+.htip-time span {
+  color: var(--muted);
+  font-weight: 400;
 }

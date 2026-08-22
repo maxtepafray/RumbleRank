@@ -12,7 +12,7 @@ const src = fs.readFileSync(target, "utf8");
 const loc = { hostname: "127.0.0.1", protocol: "http:" };
 const g = { location: loc };
 new Function("window", "location", src)(g, loc);
-const { historySvg, historyModel, nearestIndex, axisTicks } = g.RumbleRank;
+const { historySvg, historyModel, nearestIndex, axisTicks, elapsedLabel } = g.RumbleRank;
 
 let fails = 0;
 const ok = (name, cond, extra) => {
@@ -91,6 +91,22 @@ const gappy = historySvg([
   { t: T + 60, v: 12 },
 ]);
 ok("points missing viewers are skipped, not zeroed", !/NaN/.test(gappy) && gappy.includes("hr-dot"));
+
+// --- wall clock and stream runtime together ----------------------------------
+
+const STARTED = T - 3600 * 2 - 15 * 60; // live for 2h15m when the series starts
+const withStart = historySvg(real, STARTED);
+ok("axis keeps the wall clock", (withStart.match(/\d{1,2}:\d{2}/g) || []).length >= 5);
+ok("axis gains the runtime", withStart.includes("2h 15m in"), withStart.match(/\dh \d{2}m in/g));
+ok("runtime advances across the axis", (withStart.match(/ha-into/g) || []).length === 5);
+ok("no runtime labels without a start", !historySvg(real).includes("ha-into"));
+
+ok("elapsed under an hour is plain minutes", elapsedLabel(48 * 60) === "48m", elapsedLabel(48 * 60));
+ok("elapsed pads the minutes", elapsedLabel(3600 + 4 * 60) === "1h 04m", elapsedLabel(3600 + 4 * 60));
+ok("elapsed rolls over to days", elapsedLabel(51 * 3600) === "2d 3h", elapsedLabel(51 * 3600));
+ok("zero is 0m, not blank", elapsedLabel(0) === "0m");
+ok("a negative start is refused", elapsedLabel(-5) === "");
+ok("an unknown start is refused", elapsedLabel(null) === "" && elapsedLabel(undefined) === "");
 
 // --- reading the cursor back into a sample -----------------------------------
 

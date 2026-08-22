@@ -48,15 +48,18 @@ ok("drops absent values instead of storing null", set(points[1]) == {"t", "v"}, 
 ok("nothing measured is not recorded", s.record(443, {"t": NOW + 60}) is None)
 ok("a blank id is refused", s.record("", {"v": 1}) is None)
 ok("category ranks ride along", s.record(443, {"v": 1, "cr": {"gaming": 3}})["cr"] == {"gaming": 3})
+# The stream's start time rides along too, so a timeline reloaded from disk can
+# still say how far into the run a point is.
+ok("stream start is recorded", s.record(443, {"v": 2, "s": 1787422116})["s"] == 1787422116)
 
 # --- persistence ------------------------------------------------------------
 
-# Three of the four record() calls above stored something; the bare timestamp
+# Four of the five record() calls above stored something; the bare timestamp
 # did not.
 again = H.HistoryStore(TMP / "record")
-ok("a new store reads the file back", len(again.series(443)) == 3, again.series(443))
+ok("a new store reads the file back", len(again.series(443)) == 4, again.series(443))
 raw = (TMP / "record" / "443.jsonl").read_text().strip().splitlines()
-ok("one json object per line", len(raw) == 3 and json.loads(raw[0])["v"] == 100)
+ok("one json object per line", len(raw) == 4 and json.loads(raw[0])["v"] == 100)
 ok("streams are listable", "443" in again.streams(), again.streams())
 
 # --- separate streams -------------------------------------------------------

@@ -219,10 +219,15 @@ curl -s "http://127.0.0.1:8765/api/history?minutes=60&points=400"
 ```
 
 ```json
-{ "video_id": "443990646", "count": 4, "sample_seconds": 30, "persisted": true,
-  "points": [ {"t": 1787436128, "v": 1780, "r": 1, "n": 1200, "l": 40},
+{ "video_id": "443990646", "started_at": 1787422116, "count": 4,
+  "sample_seconds": 30, "persisted": true,
+  "points": [ {"t": 1787436128, "v": 1780, "r": 1, "n": 1200, "l": 40, "s": 1787422116},
               {"t": 1787436155, "v": 1774, "e": 1.69, "c": 30, "m": 15.2} ] }
 ```
+
+`started_at` (and `s` on a ranked point) is when the stream went live, so every
+point can be read as a wall-clock time *and* as a position in the run. The chart
+labels its time axis both ways, and the tooltip says "6:22:30 PM · 2h 15m in".
 
 Two cadences, because the two numbers cost very different amounts. Viewers (`v`)
 and chat (`c`, `e`, `m`) are cheap, so a sampler takes them every 30 seconds

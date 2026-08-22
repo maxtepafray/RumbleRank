@@ -1129,7 +1129,7 @@
   function historyModel(points) {
     const W = 720;
     const H = 240;
-    const pad = { t: 14, r: 52, b: 30, l: 52 };
+    const pad = { t: 14, r: 52, b: 42, l: 52 };
     const plotW = W - pad.l - pad.r;
     const plotH = H - pad.t - pad.b;
     const t0 = points.length ? points[0].t : 0;
@@ -1188,7 +1188,7 @@
   /* Hand-rolled SVG: two series on one time axis, viewers filled against the
    * left scale and rank plotted against an inverted right scale. The guide and
    * the two markers are drawn hidden; the hover handler moves them. */
-  function historySvg(points) {
+  function historySvg(points, startedAt) {
     const m = historyModel(points);
     const { pad, plotH, plotW, W, H } = m;
     const right = W - pad.r;
@@ -1209,14 +1209,18 @@
       )
       .join("");
 
-    /* Four time labels across the axis, on real sample times. */
+    /* Four time labels across the axis, on real sample times. Wall clock on
+     * top; how far into the stream underneath, when we know when it started —
+     * "half an hour in" and "6:22 PM" answer different questions. */
     const steps = 4;
     const timeAxis = Array.from({ length: steps + 1 }, (_, i) => {
       const t = m.t0 + (m.span * i) / steps;
       const px = m.x(t);
       const anchor = i === 0 ? "start" : i === steps ? "end" : "middle";
+      const into = startedAt ? elapsedLabel(t - startedAt) : "";
       return `<line class="hg hg-t" x1="${px.toFixed(1)}" y1="${floor}" x2="${px.toFixed(1)}" y2="${floor + 4}"></line>
-        <text class="ha" style="text-anchor:${anchor}" x="${px.toFixed(1)}" y="${H - 8}">${clockAt(t)}</text>`;
+        <text class="ha" style="text-anchor:${anchor}" x="${px.toFixed(1)}" y="${H - 16}">${clockAt(t)}</text>
+        ${into ? `<text class="ha ha-into" style="text-anchor:${anchor}" x="${px.toFixed(1)}" y="${H - 4}">${into} in</text>` : ""}`;
     }).join("");
 
     const line = m.viewers.map((p) => `${m.x(p.t).toFixed(1)},${m.vy(p.v).toFixed(1)}`).join(" ");
@@ -1248,11 +1252,24 @@
     <p class="hlegend"><span class="key hv"></span>Watching now<span class="key hr"></span>Global rank (right, #1 at top)</p>`;
   }
 
-  function clockAt(epoch) {
-    return new Date(epoch * 1000).toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+  function clockAt(epoch, withSeconds) {
+    return new Date(epoch * 1000).toLocaleTimeString(
+      [],
+      withSeconds
+        ? { hour: "2-digit", minute: "2-digit", second: "2-digit" }
+        : { hour: "2-digit", minute: "2-digit" }
+    );
+  }
+
+  /** How far into the run: "1h 04m", "48m", "2d 3h". */
+  function elapsedLabel(seconds) {
+    if (seconds == null || !(seconds >= 0)) return "";
+    const total = Math.floor(seconds);
+    const hours = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    if (hours >= 24) return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+    if (hours) return `${hours}h ${String(mins).padStart(2, "0")}m`;
+    return `${mins}m`;
   }
 
   function audienceShare(catalog, mine, field) {
@@ -2099,6 +2116,15 @@
       historyTimer = setTimeout(pollHistory, HISTORY_POLL_MS);
     }
 
+    /* The server reports when the stream went live; a rank we already hold
+     * knows too. Either way it is only meaningful for the stream on screen. */
+    function historyStart(series) {
+      const fromServer = series && series.started_at;
+      if (fromServer) return fromServer;
+      const watching = lastPayload && lastPayload.watching;
+      return (watching && watching.streamed_on_ts) || null;
+    }
+
     function renderRangeButtons() {
       const host = $("historyRange");
       if (!host) return;
@@ -2145,12 +2171,18 @@
         note.textContent = `Collecting — the timeline fills in every ${Math.round((series.sample_seconds || 30))}s.`;
         return;
       }
-      chart.innerHTML = historySvg(points);
-      wireHistoryHover(chart, points);
+      const startedAt = historyStart(series);
+      chart.innerHTML = historySvg(points, startedAt);
+      wireHistoryHover(chart, points, startedAt);
       const viewers = points.filter((p) => p.v != null);
       const ranks = points.filter((p) => p.r != null);
       const span = Math.round((points[points.length - 1].t - points[0].t) / 60);
       const bits = [`${fmt(points.length)} samples over ${span < 60 ? `${span} min` : `${(span / 60).toFixed(1)} h`}`];
+      if (startedAt) {
+        bits.unshift(
+          `live since ${clockAt(startedAt)} · running ${elapsedLabel(Date.now() / 1000 - startedAt)}`
+        );
+      }
       if (viewers.length) {
         const vs = viewers.map((p) => p.v);
         bits.push(`peak ${fmt(Math.max(...vs))} watching`);
@@ -2167,7 +2199,7 @@
      * actually carries. Native <title> tooltips were not enough — they only
      * appear on an exact hit, after a delay, and cannot show the rank and the
      * viewers together. */
-    function wireHistoryHover(chart, points) {
+    function wireHistoryHover(chart, points, startedAt) {
       const svg = chart.querySelector(".hchart");
       const tip = chart.querySelector(".htip");
       if (!svg || !tip || points.length < 2) return;
@@ -2230,7 +2262,7 @@
           reveal(markR, true);
         }
 
-        tip.innerHTML = historyTipHtml(point, model, nearestV, nearestR);
+        tip.innerHTML = historyTipHtml(point, model, nearestV, nearestR, startedAt);
         tip.hidden = false;
         /* Sit beside the guide, and flip to its left rather than lie on top of
          * the line once there is no room to the right. */
@@ -2245,7 +2277,7 @@
       svg.addEventListener("pointerleave", hide);
     }
 
-    function historyTipHtml(point, model, nearestV, nearestR) {
+    function historyTipHtml(point, model, nearestV, nearestR, startedAt) {
       const rows = [];
       const viewer = nearestV >= 0 ? model.viewers[nearestV] : null;
       if (point.v != null) rows.push(["Watching", fmt(point.v)]);
@@ -2259,8 +2291,9 @@
       if (point.e != null) rows.push(["Engagement", fmtShare(point.e)]);
       if (point.m != null) rows.push(["Messages / min", String(point.m)]);
       if (point.l != null) rows.push(["Likes", fmt(point.l)]);
+      const into = startedAt ? elapsedLabel(point.t - startedAt) : "";
       return (
-        `<p class="htip-time">${clockAt(point.t)}</p>` +
+        `<p class="htip-time">${clockAt(point.t, true)}${into ? `<span>${into} in</span>` : ""}</p>` +
         rows
           .map(
             ([label, value]) =>
@@ -2559,6 +2592,7 @@
     historyModel,
     nearestIndex,
     axisTicks,
+    elapsedLabel,
     withoutEditorPicks,
     onRumble,
     asExtension,

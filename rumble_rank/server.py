@@ -120,6 +120,7 @@ def _record_snapshot(payload: dict) -> None:
     for cat in payload.get("category_ranks") or []:
         if cat.get("slug") and cat.get("rank") is not None:
             cats[cat["slug"]] = cat["rank"]
+    watching = payload.get("watching") or {}
     chat = _chat_stats(payload.get("viewers")) or {}
     # A watcher that has not connected yet reports zeros; recording those would
     # draw a chat outage at the start of every stream that never happened.
@@ -136,6 +137,9 @@ def _record_snapshot(payload: dict) -> None:
             "e": chat.get("engagement_percent"),
             "c": chat.get("active_chatters"),
             "m": chat.get("messages_per_minute"),
+            # When the stream went live, so a timeline reloaded from disk can
+            # still say how far into the run each point is.
+            "s": watching.get("streamed_on_ts"),
             "cr": cats,
         },
     )
@@ -388,10 +392,21 @@ class Handler(BaseHTTPRequestHandler):
         points = _history.series(
             video_id, since=since or None, limit=int(number("points", 600)) or None
         )
+        # The most recent start we know of: from the points themselves, else the
+        # snapshot in hand.
+        started_at = None
+        for point in reversed(points):
+            if point.get("s"):
+                started_at = point["s"]
+                break
+        if started_at is None:
+            with _lock:
+                started_at = ((_latest or {}).get("watching") or {}).get("streamed_on_ts")
         self._json(
             200,
             {
                 "video_id": video_id,
+                "started_at": started_at,
                 "points": points,
                 "count": len(points),
                 "sample_seconds": _sampler.every if _sampler else None,
