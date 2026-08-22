@@ -12,7 +12,7 @@ const src = fs.readFileSync(target, "utf8");
 const loc = { hostname: "127.0.0.1", protocol: "http:" };
 const g = { location: loc };
 new Function("window", "location", src)(g, loc);
-const { historySvg } = g.RumbleRank;
+const { historySvg, historyModel, nearestIndex, axisTicks } = g.RumbleRank;
 
 let fails = 0;
 const ok = (name, cond, extra) => {
@@ -31,14 +31,24 @@ const real = [
 ];
 
 const svg = historySvg(real);
-ok("renders an svg", svg.includes("<svg") && svg.includes("viewBox=\"0 0 720 220\""));
+ok("renders an svg", svg.includes("<svg") && svg.includes(`viewBox="0 0 ${historyModel(real).W} ${historyModel(real).H}"`), svg.slice(0, 80));
 ok("draws the viewer line", (svg.match(/hv-line/g) || []).length === 1);
 ok("fills under it", svg.includes("hv-fill"));
 ok("marks each rank point", (svg.match(/hr-dot/g) || []).length === 2, svg.match(/hr-dot/g));
 ok("joins the rank points", svg.includes("hr-line"));
-ok("a hover target per viewer sample", (svg.match(/hv-hit/g) || []).length === 4);
-ok("labels the viewer peak", svg.includes(">1,802<") || svg.includes(">1802<"), svg.slice(svg.indexOf("ha\" x=\"4\"")).slice(0, 60));
+ok("one hover catcher over the plot", (svg.match(/hcatch/g) || []).length === 1);
+ok("a guide and two markers to move", svg.includes("hguide") && svg.includes("hmark-v") && svg.includes("hmark-r"));
+ok("no native title tooltips left to double up", !svg.includes("<title>"));
 ok("labels the best rank at the top", svg.includes("#1"));
+
+// --- readable increments ----------------------------------------------------
+
+ok("gridlines are labelled", (svg.match(/class="ha ha-l"/g) || []).length >= 4, svg.match(/class="ha ha-l"/g));
+ok("time axis is labelled across", (svg.match(/class="hg hg-t"/g) || []).length === 5);
+ok("steps land on round numbers", axisTicks(1802, 4).join(",") === "0,500,1000,1500,2000", axisTicks(1802, 4));
+ok("...for small streams too", axisTicks(7, 4).join(",") === "0,2,4,6,8", axisTicks(7, 4));
+ok("...and for a single viewer", axisTicks(1, 4).join(",") === "0,0.25,0.5,0.75,1", axisTicks(1, 4));
+ok("the ceiling is a gridline, so the line never touches the top", historyModel(real).vTop === 2000, historyModel(real).vTop);
 ok("no NaN coordinates", !/NaN/.test(svg));
 
 // x positions must be monotonic across the viewer line
@@ -81,5 +91,17 @@ const gappy = historySvg([
   { t: T + 60, v: 12 },
 ]);
 ok("points missing viewers are skipped, not zeroed", !/NaN/.test(gappy) && gappy.includes("hr-dot"));
+
+// --- reading the cursor back into a sample -----------------------------------
+
+const model = historyModel(real);
+ok("cursor at the left edge finds the first sample", nearestIndex(real, model.timeAt(model.pad.l)) === 0);
+ok("cursor at the right edge finds the last", nearestIndex(real, model.timeAt(model.W - model.pad.r)) === real.length - 1);
+ok("cursor mid-chart snaps to the nearest sample", nearestIndex(real, T + 30) === 1, nearestIndex(real, T + 30));
+ok("ties go to the earlier sample", nearestIndex([{ t: 0 }, { t: 10 }], 5) === 0);
+ok("a time before the series clamps to the start", nearestIndex(real, T - 500) === 0);
+ok("a time after it clamps to the end", nearestIndex(real, T + 5000) === real.length - 1);
+ok("an empty series has no nearest", nearestIndex([], 5) === -1);
+ok("x and timeAt are inverses", Math.abs(model.timeAt(model.x(T + 57)) - (T + 57)) < 0.01);
 
 process.exit(fails ? 1 : 0);

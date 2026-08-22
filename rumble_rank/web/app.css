@@ -746,6 +746,7 @@ footer code { color: var(--ink); }
 }
 
 .history-chart {
+  position: relative;
   border: 1px solid var(--line);
   border-radius: 16px;
   background: var(--card);
@@ -760,6 +761,16 @@ footer code { color: var(--ink); }
 }
 
 .hchart .hg { stroke: var(--line); stroke-width: 1; }
+.hchart .hg-base { stroke: var(--muted); opacity: 0.5; }
+.hchart .hg-t { stroke: var(--line); }
+.hchart .ha-l { text-anchor: end; }
+.hchart .hcatch { fill: transparent; }
+.hchart .hguide { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
+.hchart .hmark { stroke: var(--card); stroke-width: 2; }
+.hchart .hmark-v { fill: var(--accent); }
+.hchart .hmark-r { fill: #7cc4ff; }
+/* SVG has no hidden attribute of its own — CSS has to honour it. */
+.hchart [hidden] { display: none; }
 .hchart .hv-fill { fill: var(--accent); opacity: 0.14; }
 .hchart .hv-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; }
 .hchart .hr-line { fill: none; stroke: #7cc4ff; stroke-width: 1.5; stroke-dasharray: 4 3; }
@@ -787,3 +798,38 @@ footer code { color: var(--ink); }
 
 .hlegend .key.hv { background: var(--accent); }
 .hlegend .key.hr { background: #7cc4ff; margin-left: 12px; }
+
+.htip {
+  position: absolute;
+  top: 14px;
+  z-index: 2;
+  min-width: 132px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  font-size: 12px;
+}
+
+.htip p {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+  margin: 2px 0;
+  color: var(--muted);
+}
+
+.htip strong {
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.htip-time {
+  margin: 0 0 4px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
+  font-weight: 700;
+}

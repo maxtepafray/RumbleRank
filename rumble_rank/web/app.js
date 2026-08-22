@@ -1103,76 +1103,148 @@
     return out;
   }
 
-  /* Hand-rolled SVG: two series on one time axis, viewers filled against the
-   * left scale and rank plotted against an inverted right scale. */
-  function historySvg(points) {
+  /* A round-ish step near `target` — 1, 2, 2.5 or 5 times a power of ten — so
+   * gridlines land on numbers a person would have chosen. */
+  function niceStep(target) {
+    if (!(target > 0)) return 1;
+    const mag = Math.pow(10, Math.floor(Math.log10(target)));
+    const norm = target / mag;
+    const step = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
+    return step * mag;
+  }
+
+  /* Ticks from 0 up to at least `max`, so the top gridline is the ceiling the
+   * line is drawn against and nothing touches the edge of the box. */
+  function axisTicks(max, count) {
+    const step = niceStep(Math.max(max, 1) / Math.max(1, count));
+    const ticks = [];
+    for (let v = 0; v <= max + step / 2; v += step) ticks.push(Math.round(v * 100) / 100);
+    if (ticks[ticks.length - 1] < max) ticks.push(ticks[ticks.length - 1] + step);
+    return ticks;
+  }
+
+  /* Geometry for the timeline: the scales, the ticks, and the plot box. Shared
+   * by the renderer and by the hover handler, which has to turn a cursor
+   * position back into a sample — two copies of this arithmetic would drift. */
+  function historyModel(points) {
     const W = 720;
-    const H = 220;
-    const pad = { t: 14, r: 44, b: 22, l: 46 };
+    const H = 240;
+    const pad = { t: 14, r: 52, b: 30, l: 52 };
     const plotW = W - pad.l - pad.r;
     const plotH = H - pad.t - pad.b;
-    const t0 = points[0].t;
-    const t1 = points[points.length - 1].t;
+    const t0 = points.length ? points[0].t : 0;
+    const t1 = points.length ? points[points.length - 1].t : 1;
     const span = Math.max(1, t1 - t0);
-    const x = (t) => pad.l + ((t - t0) / span) * plotW;
 
     const viewers = points.filter((p) => p.v != null);
-    const vMax = Math.max(1, ...viewers.map((p) => p.v));
-    const vy = (v) => pad.t + plotH - (v / vMax) * plotH;
-
     const ranks = points.filter((p) => p.r != null);
+    const vTicks = axisTicks(Math.max(1, ...viewers.map((p) => p.v)), 4);
+    const vTop = vTicks[vTicks.length - 1] || 1;
     const best = ranks.length ? Math.min(...ranks.map((p) => p.r)) : 1;
     const worst = ranks.length ? Math.max(...ranks.map((p) => p.r)) : 1;
     const rSpan = Math.max(1, worst - best);
-    const ry = (r) => pad.t + ((r - best) / rSpan) * plotH;
 
-    const grid = [0, 0.5, 1]
-      .map((f) => {
-        const y = pad.t + f * plotH;
-        return `<line class="hg" x1="${pad.l}" y1="${y}" x2="${W - pad.r}" y2="${y}"></line>`;
+    return {
+      W,
+      H,
+      pad,
+      plotW,
+      plotH,
+      t0,
+      t1,
+      span,
+      viewers,
+      ranks,
+      vTicks,
+      vTop,
+      best,
+      worst,
+      x: (t) => pad.l + ((t - t0) / span) * plotW,
+      timeAt: (px) => t0 + ((px - pad.l) / plotW) * span,
+      vy: (v) => pad.t + plotH - (v / vTop) * plotH,
+      ry: (r) => pad.t + ((r - best) / rSpan) * plotH,
+      /* Whole ranks only — half a position does not exist. */
+      rTicks: ranks.length
+        ? Array.from(new Set([best, Math.round((best + worst) / 2), worst])).sort((a, b) => a - b)
+        : [],
+    };
+  }
+
+  /** Index of the sample nearest `t`, for turning a cursor into a reading. */
+  function nearestIndex(points, t) {
+    if (!points || !points.length) return -1;
+    let lo = 0;
+    let hi = points.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (points[mid].t < t) lo = mid + 1;
+      else hi = mid;
+    }
+    const before = points[lo - 1];
+    if (before && Math.abs(before.t - t) <= Math.abs(points[lo].t - t)) return lo - 1;
+    return lo;
+  }
+
+  /* Hand-rolled SVG: two series on one time axis, viewers filled against the
+   * left scale and rank plotted against an inverted right scale. The guide and
+   * the two markers are drawn hidden; the hover handler moves them. */
+  function historySvg(points) {
+    const m = historyModel(points);
+    const { pad, plotH, plotW, W, H } = m;
+    const right = W - pad.r;
+    const floor = pad.t + plotH;
+
+    const grid = m.vTicks
+      .map((v) => {
+        const y = m.vy(v);
+        return `<line class="hg${v === 0 ? " hg-base" : ""}" x1="${pad.l}" y1="${y.toFixed(1)}" x2="${right}" y2="${y.toFixed(1)}"></line>
+          <text class="ha ha-l" x="${pad.l - 6}" y="${(y + 3.5).toFixed(1)}">${fmt(v)}</text>`;
       })
       .join("");
 
-    const line = viewers.map((p) => `${x(p.t).toFixed(1)},${vy(p.v).toFixed(1)}`).join(" ");
-    const area = viewers.length
-      ? `<polygon class="hv-fill" points="${x(viewers[0].t).toFixed(1)},${pad.t + plotH} ${line} ${x(viewers[viewers.length - 1].t).toFixed(1)},${pad.t + plotH}"></polygon>`
+    const rankAxis = m.rTicks
+      .map(
+        (r) =>
+          `<text class="ha ha-r" x="${right + 6}" y="${(m.ry(r) + 3.5).toFixed(1)}">#${fmt(r)}</text>`
+      )
+      .join("");
+
+    /* Four time labels across the axis, on real sample times. */
+    const steps = 4;
+    const timeAxis = Array.from({ length: steps + 1 }, (_, i) => {
+      const t = m.t0 + (m.span * i) / steps;
+      const px = m.x(t);
+      const anchor = i === 0 ? "start" : i === steps ? "end" : "middle";
+      return `<line class="hg hg-t" x1="${px.toFixed(1)}" y1="${floor}" x2="${px.toFixed(1)}" y2="${floor + 4}"></line>
+        <text class="ha" style="text-anchor:${anchor}" x="${px.toFixed(1)}" y="${H - 8}">${clockAt(t)}</text>`;
+    }).join("");
+
+    const line = m.viewers.map((p) => `${m.x(p.t).toFixed(1)},${m.vy(p.v).toFixed(1)}`).join(" ");
+    const area = m.viewers.length
+      ? `<polygon class="hv-fill" points="${m.x(m.viewers[0].t).toFixed(1)},${floor} ${line} ${m.x(m.viewers[m.viewers.length - 1].t).toFixed(1)},${floor}"></polygon>`
       : "";
-    const viewerLine = viewers.length
-      ? `<polyline class="hv-line" points="${line}"></polyline>`
-      : "";
+    const viewerLine = m.viewers.length ? `<polyline class="hv-line" points="${line}"></polyline>` : "";
 
     const rankLine =
-      ranks.length > 1
-        ? `<polyline class="hr-line" points="${ranks.map((p) => `${x(p.t).toFixed(1)},${ry(p.r).toFixed(1)}`).join(" ")}"></polyline>`
+      m.ranks.length > 1
+        ? `<polyline class="hr-line" points="${m.ranks.map((p) => `${m.x(p.t).toFixed(1)},${m.ry(p.r).toFixed(1)}`).join(" ")}"></polyline>`
         : "";
-    const rankDots = ranks
+    const rankDots = m.ranks
       .map(
         (p) =>
-          `<circle class="hr-dot" cx="${x(p.t).toFixed(1)}" cy="${ry(p.r).toFixed(1)}" r="3"><title>#${fmt(p.r)}${p.n ? ` of ${fmt(p.n)}` : ""} · ${clockAt(p.t)}${p.v != null ? ` · ${fmt(p.v)} watching` : ""}</title></circle>`
-      )
-      .join("");
-    /* One hover target per viewer sample, invisible but wide enough to hit. */
-    const hover = viewers
-      .map(
-        (p) =>
-          `<circle class="hv-hit" cx="${x(p.t).toFixed(1)}" cy="${vy(p.v).toFixed(1)}" r="6"><title>${fmt(p.v)} watching · ${clockAt(p.t)}${p.c != null ? ` · ${fmt(p.c)} chatting` : ""}</title></circle>`
+          `<circle class="hr-dot" cx="${m.x(p.t).toFixed(1)}" cy="${m.ry(p.r).toFixed(1)}" r="3"></circle>`
       )
       .join("");
 
-    const labels = [
-      `<text class="ha" x="4" y="${pad.t + 4}">${fmt(vMax)}</text>`,
-      `<text class="ha" x="4" y="${pad.t + plotH}">0</text>`,
-      `<text class="ha ha-r" x="${W - pad.r + 6}" y="${pad.t + 4}">#${fmt(best)}</text>`,
-      ranks.length > 1
-        ? `<text class="ha ha-r" x="${W - pad.r + 6}" y="${pad.t + plotH}">#${fmt(worst)}</text>`
-        : "",
-      `<text class="ha" x="${pad.l}" y="${H - 6}">${clockAt(t0)}</text>`,
-      `<text class="ha ha-end" x="${W - pad.r}" y="${H - 6}">${clockAt(t1)}</text>`,
-    ].join("");
+    const hover = `<line class="hguide" x1="0" y1="${pad.t}" x2="0" y2="${floor}" hidden></line>
+      <circle class="hmark hmark-v" cx="0" cy="0" r="4" hidden></circle>
+      <circle class="hmark hmark-r" cx="0" cy="0" r="5" hidden></circle>
+      <rect class="hcatch" x="${pad.l}" y="${pad.t}" width="${plotW}" height="${plotH}"></rect>`;
 
     return `<svg viewBox="0 0 ${W} ${H}" class="hchart" role="img" aria-label="Viewers and rank over time">
-      ${grid}${area}${viewerLine}${rankLine}${rankDots}${hover}${labels}
+      ${grid}${timeAxis}${area}${viewerLine}${rankLine}${rankDots}${rankAxis}${hover}
     </svg>
+    <div class="htip" hidden></div>
     <p class="hlegend"><span class="key hv"></span>Watching now<span class="key hr"></span>Global rank (right, #1 at top)</p>`;
   }
 
@@ -1442,6 +1514,8 @@
     let chatTimer = null;
     let historyTimer = null;
     let historyMinutes = 0;
+    let readingHistory = false;
+    let pendingHistory = null;
 
     function storageGet(key, fallback) {
       try {
@@ -2005,6 +2079,8 @@
     function startHistoryPolling() {
       stopHistoryPolling();
       if (!historyWrap) return;
+      readingHistory = false;
+      pendingHistory = null;
       pollHistory();
     }
 
@@ -2033,6 +2109,8 @@
       host.querySelectorAll("[data-minutes]").forEach((btn) => {
         btn.addEventListener("click", () => {
           historyMinutes = Number(btn.getAttribute("data-minutes")) || 0;
+          readingHistory = false;
+          pendingHistory = null;
           renderRangeButtons();
           pollHistory();
         });
@@ -2041,6 +2119,13 @@
 
     function renderHistory(series) {
       if (!historyWrap) return;
+      /* Never redraw the chart out from under a cursor that is reading it: the
+       * poll lands every 30s, and replacing the markup would take the tooltip
+       * with it mid-hover. Hold the new data until the pointer leaves. */
+      if (readingHistory && series && historyWrap.querySelector(".hchart")) {
+        pendingHistory = series;
+        return;
+      }
       const note = $("historyNote");
       const chart = $("historyChart");
       if (!series) {
@@ -2061,6 +2146,7 @@
         return;
       }
       chart.innerHTML = historySvg(points);
+      wireHistoryHover(chart, points);
       const viewers = points.filter((p) => p.v != null);
       const ranks = points.filter((p) => p.r != null);
       const span = Math.round((points[points.length - 1].t - points[0].t) / 60);
@@ -2074,6 +2160,114 @@
       }
       if (!series.persisted) bits.push("not being saved to disk");
       note.textContent = bits.join(" · ");
+    }
+
+    /* Follow the cursor along the timeline: nearest sample wins, the guide and
+     * markers snap to it, and the card reads out every number that sample
+     * actually carries. Native <title> tooltips were not enough — they only
+     * appear on an exact hit, after a delay, and cannot show the rank and the
+     * viewers together. */
+    function wireHistoryHover(chart, points) {
+      const svg = chart.querySelector(".hchart");
+      const tip = chart.querySelector(".htip");
+      if (!svg || !tip || points.length < 2) return;
+      const model = historyModel(points);
+      const guide = svg.querySelector(".hguide");
+      const markV = svg.querySelector(".hmark-v");
+      const markR = svg.querySelector(".hmark-r");
+
+      /* SVG elements have no `hidden` IDL property — assigning one sets a
+       * useless expando and leaves the attribute (and so `display: none`) in
+       * place. The attribute has to be moved by hand. */
+      const reveal = (el, on) =>
+        on ? el.removeAttribute("hidden") : el.setAttribute("hidden", "");
+
+      function hide() {
+        readingHistory = false;
+        if (pendingHistory) {
+          const held = pendingHistory;
+          pendingHistory = null;
+          renderHistory(held);
+          return;
+        }
+        tip.hidden = true;
+        reveal(guide, false);
+        reveal(markV, false);
+        reveal(markR, false);
+      }
+
+      function show(event) {
+        readingHistory = true;
+        const box = svg.getBoundingClientRect();
+        if (!box.width) return;
+        /* Client pixels -> viewBox units. The SVG scales to its container, so
+         * the ratio is whatever the browser settled on this frame. */
+        const vx = ((event.clientX - box.left) / box.width) * model.W;
+        const t = model.timeAt(Math.max(model.pad.l, Math.min(model.W - model.pad.r, vx)));
+        const i = nearestIndex(points, t);
+        if (i < 0) return;
+        const point = points[i];
+        const px = model.x(point.t);
+
+        guide.setAttribute("x1", px);
+        guide.setAttribute("x2", px);
+        reveal(guide, true);
+
+        /* Viewers are sampled far more often than rank, so the two markers
+         * track different samples: the nearest reading of each. */
+        const nearestV = nearestIndex(model.viewers, point.t);
+        if (nearestV >= 0) {
+          const v = model.viewers[nearestV];
+          markV.setAttribute("cx", model.x(v.t));
+          markV.setAttribute("cy", model.vy(v.v));
+          reveal(markV, true);
+        }
+        const nearestR = nearestIndex(model.ranks, point.t);
+        if (nearestR >= 0) {
+          const r = model.ranks[nearestR];
+          markR.setAttribute("cx", model.x(r.t));
+          markR.setAttribute("cy", model.ry(r.r));
+          reveal(markR, true);
+        }
+
+        tip.innerHTML = historyTipHtml(point, model, nearestV, nearestR);
+        tip.hidden = false;
+        /* Sit beside the guide, and flip to its left rather than lie on top of
+         * the line once there is no room to the right. */
+        const wide = tip.offsetWidth || 150;
+        const left = (px / model.W) * box.width;
+        const flip = left + 12 + wide > box.width;
+        tip.style.left = `${Math.max(4, Math.min(box.width - wide - 4, flip ? left - wide - 12 : left + 12))}px`;
+      }
+
+      svg.addEventListener("pointermove", show);
+      svg.addEventListener("pointerdown", show);
+      svg.addEventListener("pointerleave", hide);
+    }
+
+    function historyTipHtml(point, model, nearestV, nearestR) {
+      const rows = [];
+      const viewer = nearestV >= 0 ? model.viewers[nearestV] : null;
+      if (point.v != null) rows.push(["Watching", fmt(point.v)]);
+      else if (viewer) rows.push(["Watching", `${fmt(viewer.v)} (${clockAt(viewer.t)})`]);
+      const rank = point.r != null ? point : nearestR >= 0 ? model.ranks[nearestR] : null;
+      if (rank) {
+        const when = rank === point ? "" : ` (${clockAt(rank.t)})`;
+        rows.push(["Global rank", `#${fmt(rank.r)}${rank.n ? ` of ${fmt(rank.n)}` : ""}${when}`]);
+      }
+      if (point.c != null) rows.push(["Chatting", fmt(point.c)]);
+      if (point.e != null) rows.push(["Engagement", fmtShare(point.e)]);
+      if (point.m != null) rows.push(["Messages / min", String(point.m)]);
+      if (point.l != null) rows.push(["Likes", fmt(point.l)]);
+      return (
+        `<p class="htip-time">${clockAt(point.t)}</p>` +
+        rows
+          .map(
+            ([label, value]) =>
+              `<p><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></p>`
+          )
+          .join("")
+      );
     }
 
     function renderResult(data, keepBoard) {
@@ -2362,6 +2556,9 @@
     clearCache,
     edition,
     historySvg,
+    historyModel,
+    nearestIndex,
+    axisTicks,
     withoutEditorPicks,
     onRumble,
     asExtension,
