@@ -1415,19 +1415,31 @@
       return { label: cat.label, neighbors: cat.neighbors, catalog: cat.catalog };
     }
 
-    function renderTabs(data) {
-      const tabs = $("tabs");
+    function boardItems(data) {
       const items = [{ key: "global", label: "Global" }].concat(
         (data.category_ranks || []).map((c) => ({ key: c.slug, label: c.label }))
       );
       if (data.editor_picks && data.editor_picks.total_live) {
         items.push({ key: "picks", label: "Editor Picks" });
       }
-      if (!items.some((t) => t.key === boardKey)) boardKey = "global";
+      return items;
+    }
+
+    /* boardKey holds what the user picked; a payload that happens to be missing
+     * that board (a quick refresh with no Editor Picks, say) falls back to Global
+     * for this render only, so the choice comes back when the board does. */
+    function activeBoardKey(data) {
+      return boardItems(data).some((t) => t.key === boardKey) ? boardKey : "global";
+    }
+
+    function renderTabs(data) {
+      const tabs = $("tabs");
+      const items = boardItems(data);
+      const active = activeBoardKey(data);
       tabs.innerHTML = items
         .map(
           (t) =>
-            `<button type="button" class="tab-btn${t.key === boardKey ? " active" : ""}" data-board="${escapeHtml(t.key)}">${escapeHtml(t.label)}</button>`
+            `<button type="button" class="tab-btn${t.key === active ? " active" : ""}" data-board="${escapeHtml(t.key)}">${escapeHtml(t.label)}</button>`
         )
         .join("");
       tabs.querySelectorAll("[data-board]").forEach((btn) => {
@@ -1441,7 +1453,7 @@
     }
 
     function renderBoard(data) {
-      const src = boardSource(data, boardKey);
+      const src = boardSource(data, activeBoardKey(data));
       let rows = src.neighbors || [];
       if (showAll && src.catalog) {
         rows = src.catalog.map((row, i) =>
@@ -1740,8 +1752,11 @@
           details: quick && sameStream ? lastPayload.stream : null,
           onProgress: setProgress,
         });
-        if (!quick) showAll = false;
-        renderResult(data, quick);
+        /* Re-ranking the stream already on screen — a Refetch, an auto-refresh,
+         * or the same URL submitted again — keeps whichever board the user was
+         * reading. Only a different stream sends them back to Global. */
+        if (!sameStream) showAll = false;
+        renderResult(data, sameStream);
       } catch (err) {
         if (!quick) resultEl.hidden = true;
         showStatus(err.message || String(err));
