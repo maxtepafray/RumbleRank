@@ -32,6 +32,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from rumble_rank import APP_NAME, __version__
+from rumble_rank._version import version_info
 from rumble_rank.chat import ChatWatcher
 
 DEFAULT_HOST = "127.0.0.1"
@@ -262,7 +263,7 @@ class Handler(BaseHTTPRequestHandler):
         ):
             return self._static(path[1:])
         if path == "/api/version":
-            return self._json(200, {"name": APP_NAME, "version": __version__})
+            return self._json(200, {"name": APP_NAME, **version_info()})
         if path == "/api/health":
             with _lock:
                 has = _latest is not None

@@ -17,7 +17,7 @@
       ? document.currentScript.src
       : "";
 
-  const VERSION = "0.9.0";
+  const VERSION = "0.9.1";
 
   const BASE = "https://rumble.com";
   const WATCHING_NOW = "https://wn0.rumble.com/service.php?name=video.watching-now";
@@ -1318,7 +1318,7 @@
         <footer>
           <p>Official Live Stream API is creator-only (<code>/-livestream-api/get-data</code>). Global rank uses <code>/browse/live</code>; category rank uses <code>/category/…</code> live grids.</p>
           <p>On a Rumble tab, use the <a data-rr="bookmark" href="#">Rank on Rumble</a> bookmarklet.</p>
-          <p class="version">Rumble Rank ${edition()} v${VERSION} — not affiliated with Rumble.</p>
+          <p class="version" data-rr="version">Rumble Rank ${edition()} v${VERSION} — not affiliated with Rumble.</p>
         </footer>
       </div>`;
   }
@@ -1434,10 +1434,29 @@
       try {
         const res = await fetch(`${localApiBase()}/api/health`);
         setApiStatus(res.ok);
+        if (res.ok) showBuild();
         return res.ok;
       } catch {
         setApiStatus(false);
         return false;
+      }
+    }
+
+    /* The page only knows its release number. The server knows which commit it
+     * was built from (git describe, stamped at package time), so ask it once
+     * and put that in the footer — it is what a bug report needs. */
+    async function showBuild() {
+      const line = $("version");
+      if (!line || line.dataset.build) return;
+      try {
+        const res = await fetch(`${localApiBase()}/api/version`);
+        if (!res.ok) return;
+        const info = await res.json();
+        if (!info.build || info.build === info.version) return;
+        line.dataset.build = info.build;
+        line.textContent = `Rumble Rank ${edition()} v${VERSION} · build ${info.build} — not affiliated with Rumble.`;
+      } catch {
+        /* no server, or an older one without build info — leave the line be */
       }
     }
 

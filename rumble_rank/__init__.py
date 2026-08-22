@@ -2,6 +2,6 @@
 
 __all__ = ["__version__", "APP_NAME", "APP_ID"]
 
-__version__ = "0.9.0"
+__version__ = "0.9.1"
 APP_NAME = "Rumble Rank"
 APP_ID = "rumble-rank"

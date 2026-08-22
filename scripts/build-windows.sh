@@ -28,6 +28,22 @@ cd "$REPO_ROOT"
 VERSION="$(python3 -c 'import re,pathlib; print(re.search(r"__version__ = \"([^\"]+)\"", pathlib.Path("rumble_rank/__init__.py").read_text()).group(1))')"
 echo "==> Rumble Rank $VERSION for Windows x64 (embedded Python $PYTHON_VERSION)"
 
+# --- build stamp -------------------------------------------------------------
+# git describe goes into the package as rumble_rank/_build.py, so the artifact
+# can say which commit it came from; a packaged build has no .git to ask.
+# Removed again on exit, however this script ends — it must not linger in the
+# working tree and get committed.
+cleanup_stamp() { python3 "$REPO_ROOT/scripts/stamp-build.py" clean; }
+trap cleanup_stamp EXIT
+BUILD_ID="$(python3 "$REPO_ROOT/scripts/stamp-build.py" write)"
+# An artifact built off an exact release tag keeps the clean name; anything else
+# carries the describe string so two dev builds can never be confused.
+SUFFIX="$VERSION"
+if [ "$BUILD_ID" != "v$VERSION" ] && [ "$BUILD_ID" != "$VERSION" ]; then
+  SUFFIX="$BUILD_ID"
+fi
+echo "==> Build $BUILD_ID"
+
 command -v unzip >/dev/null || { echo "unzip is required." >&2; exit 1; }
 command -v zip   >/dev/null || { echo "zip is required." >&2; exit 1; }
 
@@ -50,7 +66,7 @@ else
 fi
 
 # --- lay out the package -----------------------------------------------------
-STAGE="$BUILD/RumbleRank-${VERSION}-win64"
+STAGE="$BUILD/RumbleRank-${SUFFIX}-win64"
 rm -rf "$BUILD"
 mkdir -p "$STAGE/python" "$DIST"
 
@@ -76,6 +92,7 @@ cat > "$STAGE/Rumble Rank.bat" <<'BATEOF'
 @echo off
 title Rumble Rank
 cd /d "%~dp0"
+set PYTHONSAFEPATH=1
 python\python.exe -m rumble_rank %*
 if errorlevel 1 (
   echo.
@@ -86,7 +103,7 @@ BATEOF
 sed -i 's/$/\r/' "$STAGE/Rumble Rank.bat"
 
 cat > "$STAGE/README.txt" <<TXTEOF
-Rumble Rank $VERSION
+Rumble Rank $VERSION ($BUILD_ID)
 ====================
 
 Double-click "Rumble Rank.bat".
@@ -108,10 +125,10 @@ TXTEOF
 sed -i 's/$/\r/' "$STAGE/README.txt"
 
 # --- zip ---------------------------------------------------------------------
-FINAL="$DIST/RumbleRank-${VERSION}-win64.zip"
+FINAL="$DIST/RumbleRank-${SUFFIX}-win64.zip"
 rm -f "$FINAL"
 echo "==> Zipping"
-(cd "$BUILD" && zip -qr "$FINAL" "RumbleRank-${VERSION}-win64")
+(cd "$BUILD" && zip -qr "$FINAL" "RumbleRank-${SUFFIX}-win64")
 
 echo
 echo "==> $FINAL"

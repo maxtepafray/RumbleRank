@@ -148,7 +148,7 @@ The app serves a read-only API on the same port — useful for OBS overlays, bot
 | Method | Path | Role |
 | --- | --- | --- |
 | `GET` | `/api/health` | Is the server up, and is there a snapshot? |
-| `GET` | `/api/version` | Name and version. |
+| `GET` | `/api/version` | Name, release version, and which commit this build came from. |
 | `GET` | `/api/latest` | The full last payload, including catalog arrays. |
 | `GET` | `/api/summary` | Ranks, shares, likes, chat activity — no catalog arrays. |
 | `GET` | `/api/chat` | Live chat activity for the tracked stream. |
@@ -162,6 +162,25 @@ curl -sN http://127.0.0.1:8765/api/stream
 
 `/api/latest` and `/api/summary` return `404` until you have ranked something at
 least once. Turn on **Auto-refresh** in the UI to keep the snapshot warm.
+
+### Which build am I running?
+
+```bash
+curl -s http://127.0.0.1:8765/api/version
+```
+
+```json
+{ "name": "Rumble Rank", "version": "0.9.1", "build": "v0.9.1-3-gabc1234",
+  "commit": "abc1234", "built_at": "2026-08-22T21:19:28+00:00", "source": "build" }
+```
+
+`version` is the release number; `build` is `git describe`, so a build three
+commits past a tag says so (and a dirty tree is marked `-dirty`). The build
+scripts stamp it into the package at build time — a packaged AppImage has no
+`.git` to ask — and a source checkout describes itself live instead. Artifacts
+built off an exact release tag keep a clean name; anything else carries the
+describe string, so two dev builds can never be mistaken for each other. The
+footer shows the build string whenever the app is serving it.
 
 ### Chat activity
 

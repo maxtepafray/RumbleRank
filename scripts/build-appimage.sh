@@ -21,6 +21,22 @@ cd "$REPO_ROOT"
 VERSION="$(python3 -c 'import re,pathlib; print(re.search(r"__version__ = \"([^\"]+)\"", pathlib.Path("rumble_rank/__init__.py").read_text()).group(1))')"
 echo "==> Rumble Rank $VERSION (Python $PYTHON_VERSION)"
 
+# --- build stamp -------------------------------------------------------------
+# git describe goes into the package as rumble_rank/_build.py, so the artifact
+# can say which commit it came from; a packaged build has no .git to ask.
+# Removed again on exit, however this script ends — it must not linger in the
+# working tree and get committed.
+cleanup_stamp() { python3 "$REPO_ROOT/scripts/stamp-build.py" clean; }
+trap cleanup_stamp EXIT
+BUILD_ID="$(python3 "$REPO_ROOT/scripts/stamp-build.py" write)"
+# An artifact built off an exact release tag keeps the clean name; anything else
+# carries the describe string so two dev builds can never be confused.
+SUFFIX="$VERSION"
+if [ "$BUILD_ID" != "v$VERSION" ] && [ "$BUILD_ID" != "$VERSION" ]; then
+  SUFFIX="$BUILD_ID"
+fi
+echo "==> Build $BUILD_ID"
+
 command -v python3 >/dev/null || { echo "python3 is required." >&2; exit 1; }
 
 # --- isolated build venv -----------------------------------------------------
@@ -73,7 +89,7 @@ if [ -z "$APPIMAGETOOL" ]; then
   APPIMAGETOOL="$TOOL_DIR/squashfs-root/usr/bin/appimagetool"
 fi
 
-FINAL="$DIST/Rumble_Rank-${VERSION}-x86_64.AppImage"
+FINAL="$DIST/Rumble_Rank-${SUFFIX}-x86_64.AppImage"
 echo "==> Packaging AppImage"
 ARCH=x86_64 "$APPIMAGETOOL" --no-appstream "$APPDIR" "$FINAL" 2>&1 | grep -vi "^$" | tail -5
 chmod +x "$FINAL"
