@@ -1,6 +1,6 @@
 @echo off
 setlocal
-cd /d "%~dp0"
+cd /d "%~dp0.."
 
 where py >nul 2>nul
 if %errorlevel%==0 (
@@ -23,7 +23,5 @@ pause
 exit /b 1
 
 :run
-echo Starting Rumble Rank at http://127.0.0.1:8765
-start "" "http://127.0.0.1:8765/"
-%PY% api_server.py
+%PY% -m rumble_rank %*
 if errorlevel 1 pause

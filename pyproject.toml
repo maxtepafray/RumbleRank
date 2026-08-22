@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rumble-rank"
+dynamic = ["version"]
+description = "Rank a Rumble livestream among the streams that are live right now."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+authors = [{ name = "Max Tepafray" }]
+keywords = ["rumble", "livestream", "rank", "viewers", "obs"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Environment :: Web Environment",
+  "Intended Audience :: End Users/Desktop",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Topic :: Multimedia :: Video",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/maxtepafray/RumbleRank"
+Source = "https://github.com/maxtepafray/RumbleRank"
+Issues = "https://github.com/maxtepafray/RumbleRank/issues"
+
+[project.scripts]
+rumble-rank = "rumble_rank.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "rumble_rank.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["rumble_rank*"]
+
+[tool.setuptools.package-data]
+rumble_rank = ["web/*", "web/icons/*"]

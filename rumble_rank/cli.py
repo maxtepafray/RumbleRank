@@ -1,0 +1,132 @@
+"""Command line front end: parse options, start the server, open a browser."""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import os
+import signal
+import sys
+import threading
+import webbrowser
+
+from rumble_rank import APP_NAME, __version__
+from rumble_rank.server import DEFAULT_HOST, DEFAULT_PORT, build_server
+
+
+def _env_int(name: str, fallback: int) -> int:
+    raw = os.environ.get(name)
+    if not raw:
+        return fallback
+    try:
+        return int(raw)
+    except ValueError:
+        return fallback
+
+
+def _parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="rumble-rank",
+        description=f"{APP_NAME} — local app and read-only JSON API.",
+    )
+    p.add_argument(
+        "--host",
+        default=os.environ.get("RUMBLE_RANK_HOST", DEFAULT_HOST),
+        help="interface to bind (default: %(default)s)",
+    )
+    p.add_argument(
+        "--port",
+        type=int,
+        default=_env_int("RUMBLE_RANK_PORT", DEFAULT_PORT),
+        help="port to bind (default: %(default)s)",
+    )
+    p.add_argument(
+        "--no-browser",
+        dest="browser",
+        action="store_false",
+        help="do not open a browser tab on start (implied when not on a desktop)",
+    )
+    p.add_argument(
+        "--quiet",
+        action="store_true",
+        help="only log errors, not every request",
+    )
+    p.add_argument(
+        "--version",
+        action="version",
+        version=f"{APP_NAME} {__version__}",
+    )
+    return p
+
+
+def _headless() -> bool:
+    """True when there is no desktop to open a browser on.
+
+    Only Unix-likes advertise a display through the environment; Windows and
+    macOS always have one, so checking DISPLAY there would wrongly suppress the
+    browser on every launch.
+    """
+    if sys.platform.startswith(("win", "darwin", "cygwin")):
+        return False
+    return not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def _open_browser(url: str) -> None:
+    def go() -> None:
+        try:
+            webbrowser.open_new_tab(url)
+        except Exception:  # a missing browser must never take the server down
+            pass
+
+    threading.Timer(0.4, go).start()
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+
+    try:
+        httpd = build_server(args.host, args.port, quiet=args.quiet)
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            print(
+                f"Port {args.port} is already in use — {APP_NAME} may be running "
+                f"already at http://{args.host}:{args.port}/\n"
+                f"Use --port to pick another one.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"Cannot bind {args.host}:{args.port} — {exc}", file=sys.stderr)
+        return 1
+
+    shown = "localhost" if args.host in {"127.0.0.1", "0.0.0.0", "::1"} else args.host
+    url = f"http://{shown}:{args.port}/"
+
+    print(f"{APP_NAME} {__version__}")
+    print(f"  app  {url}")
+    print(f"  api  {url}api/summary  {url}api/latest  {url}api/stream")
+    print("  stop  Ctrl+C")
+
+    if args.browser and not _headless():
+        _open_browser(url)
+
+    stop = threading.Event()
+
+    def shutdown(_signum: int, _frame: object) -> None:
+        stop.set()
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, shutdown)
+        except (ValueError, OSError):  # not on the main thread, or unsupported
+            pass
+
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+
+    print("\nStopped.")
+    return 0

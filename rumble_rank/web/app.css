@@ -55,10 +55,14 @@ body > * { position: relative; z-index: 1; }
 .mark {
   width: 42px;
   height: 42px;
+  flex: none;
   border-radius: 12px;
+  overflow: hidden;
   background: linear-gradient(160deg, var(--accent), #7ea31a);
   box-shadow: inset 0 0 0 2px rgba(0,0,0,0.15);
 }
+
+.mark svg { display: block; }
 
 .eyebrow {
   margin: 0;
@@ -684,4 +688,9 @@ footer code { color: var(--ink); }
   .row { flex-direction: column; }
   button { height: 46px; }
   .top { flex-direction: column; align-items: flex-start; }
+}
+
+.version {
+  color: var(--muted);
+  opacity: 0.7;
 }

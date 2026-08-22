@@ -1,136 +1,267 @@
+<div align="center">
+
+<img src="rumble_rank/web/icons/icon-128.png" width="96" alt="">
+
 # Rumble Rank
 
-Paste a Rumble livestream URL and rank it among streams that are live right now.
+**Paste a Rumble livestream URL. Find out where it ranks among every stream that is live right now.**
 
-## Windows (easiest)
+Global rank · category rank · like rank · viewer-mix charts · a local JSON API for OBS
 
-1. Install [Python](https://www.python.org/downloads/) once. Check **Add python.exe to PATH**.
-2. Double-click **`Start Rumble Rank.bat`**.
-3. A browser tab opens at http://127.0.0.1:8765 — paste a stream URL and rank.
+Self-contained builds for Linux and Windows — no Python install required
 
-No Chrome developer mode, no unpacked extension. The local app fetches Rumble for you and also serves the JSON API.
+[![License: MIT](https://img.shields.io/badge/License-MIT-c6f04d.svg)](LICENSE)
+![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-c6f04d.svg)
+![No dependencies](https://img.shields.io/badge/dependencies-none-c6f04d.svg)
 
-Leave the black window open while you use it. Close that window to stop.
+</div>
 
-Rumble’s official [Live Stream API](https://rumble.support/help/how-to-use-rumble-s-live-stream-api) is keyed to *your* stream and cannot list anyone else’s.
+---
 
-## Why a normal webpage is not enough
+## Install
 
-| Surface | CORS from a random website |
-| --- | --- |
-| `GET /browse/live?page=N` (the catalog) | **No** |
-| Stream page HTML | **No** |
-| `GET wn0.rumble.com/service.php?name=video.watching-now&video_id=` | Yes |
-| `GET /embedJS/u3/?request=video&ver=2&v=` | Yes |
+### Linux — AppImage
 
-A tab opened as a file or random website cannot read `/browse/live` (no CORS). Ways around that:
-
-1. **Windows double-click** (`Start Rumble Rank.bat`) — local app proxies Rumble. Best for most people.
-2. **Unpacked extension** — `host_permissions` let the page fetch Rumble.
-3. **Bookmarklet** — runs *on* rumble.com, so `/browse/live` is same-origin.
-
-## Install in Chrome (unpacked extension)
-
-This is not on the Chrome Web Store. You load the folder yourself. That is normal for a local project.
-
-### 1. Get the folder
-
-You need the `rumble_rank` directory that contains `manifest.json`, `app.js`, `app.css`, `index.html`, and `background.js`. Unzip it somewhere permanent (for example `Documents\rumble_rank`). Don’t move or rename that folder after install, or Chrome will disable the extension.
-
-### 2. Open the extensions page
-
-In Chrome’s address bar type:
-
-```
-chrome://extensions
-```
-
-and press Enter.
-
-Edge: `edge://extensions`  
-Brave: `brave://extensions`
-
-### 3. Turn on Developer mode
-
-Top right of that page, switch **Developer mode** on. You should then see **Load unpacked**, **Pack extension**, and **Update**.
-
-### 4. Load this folder
-
-1. Click **Load unpacked**.
-2. Select the `rumble_rank` folder itself (the one that **directly** contains `manifest.json`), not its parent.
-3. **Rumble Rank** should appear in the list, enabled.
-
-If Chrome says it cannot find a manifest, you selected the wrong folder.
-
-### 5. Pin it and open it
-
-1. Click the puzzle-piece **Extensions** icon to the right of the address bar.
-2. Pin **Rumble Rank**.
-3. Click the Rumble Rank toolbar icon. A new tab opens with the ranker.
-4. Paste a Rumble watch URL (`https://rumble.com/v….html`) or embed URL and click **Rank it**.
-
-The first rank can take a minute while it walks the live catalog.
-
-### After you update the files
-
-On `chrome://extensions`, find Rumble Rank and click the reload arrow. Then close the old ranker tab and open it again from the toolbar icon.
-
-### Warnings you may see
-
-- **“Disable developer mode extensions”** on startup — expected. Choose to keep them. It goes away only if the extension is published to the store.
-- Chrome may ask for access to `rumble.com` (and `127.0.0.1` if you use the local API). Allow that, or ranking cannot fetch the live list.
-
-### Optional: local JSON API from the extension
-
-The extension cannot open a port. If you want `http://127.0.0.1:8765/api/summary` for OBS or scripts:
-
-1. Install Python and run `Start Rumble Rank.bat` **or** `python api_server.py`.
-2. In the ranker tab, leave **Publish to local API** checked (green = connected).
-3. Rank once. Then poll the API as below.
-
-### Firefox
-
-1. Open `about:debugging#/runtime/this-firefox`.
-2. **Load Temporary Add-on…**
-3. Choose `manifest.json` inside `rumble_rank`.
-4. Temporary add-ons are removed when Firefox quits; load it again next time.
-
-## Local read-only JSON API
-
-Chrome extensions **cannot** open a TCP port. If you use the extension instead of the .bat app, start the same companion and leave **Publish to local API** on:
+Download the AppImage from [Releases](https://github.com/maxtepafray/RumbleRank/releases), then:
 
 ```bash
-python3 api_server.py          # http://127.0.0.1:8765
+chmod +x Rumble_Rank-*.AppImage
+./Rumble_Rank-*.AppImage
 ```
+
+Python is bundled. Nothing else to install. Your browser opens at <http://127.0.0.1:8765>.
+
+### Windows
+
+Download `RumbleRank-<version>-win64.zip` from [Releases](https://github.com/maxtepafray/RumbleRank/releases),
+unzip it anywhere, and double-click **`Rumble Rank.bat`**.
+
+Python is bundled — nothing to install, no admin rights needed. Leave the console
+window open while you use it; closing it stops the app.
+
+<details>
+<summary>Using an already-installed Python instead</summary>
+
+If you'd rather not download the bundle and already have
+[Python](https://www.python.org/downloads/) (ticked **Add python.exe to PATH**),
+double-click **`scripts\Rumble Rank.bat`** from a source checkout.
+
+</details>
+
+### From source — any platform
+
+```bash
+git clone https://github.com/maxtepafray/RumbleRank
+cd RumbleRank
+python3 -m rumble_rank
+```
+
+There are no third-party dependencies — the standard library is all it needs.
+`pip install .` also works, and puts a `rumble-rank` command on your PATH.
+
+---
+
+## Use it
+
+Paste a Rumble watch URL (`https://rumble.com/v….html`) or an embed URL, click **Rank it**.
+
+The first rank takes up to a minute — it walks the entire live catalog. After that,
+results are cached for 90 seconds and **Refetch** is fast.
+
+### Options
+
+```
+rumble-rank [--host HOST] [--port PORT] [--no-browser] [--quiet] [--version]
+```
+
+| Flag | Default | What it does |
+| --- | --- | --- |
+| `--host` | `127.0.0.1` | Interface to bind. Also `RUMBLE_RANK_HOST`. |
+| `--port` | `8765` | Port to bind. Also `RUMBLE_RANK_PORT`. |
+| `--no-browser` | — | Don't open a tab. Implied when there is no display. |
+| `--quiet` | — | Log errors only, not every request. |
+
+> **Bind to localhost.** `--host 0.0.0.0` exposes the UI to your network. The
+> `/proxy` and `/api/ingest` endpoints stay localhost-only regardless, but the
+> UI and read endpoints do not — only widen the bind on a network you trust.
+
+---
+
+## What it measures
+
+1. Resolves the URL to a numeric `video_id`, plus primary and secondary category slugs from the stream page.
+2. Walks `/browse/live` until there is no `rel=next` — that's the **global** rank.
+3. Walks `/category/{slug}` live grids (`rum-videos-grid` JSON, `video_type=live`) for **category** rank. A secondary category is ranked the same way.
+4. Reads exact viewer counts from Rumble's watching-now service.
+5. Reports **#N of M** globally and per category, ordered by current `watching_now`.
+6. Plots a **viewer mix** bar chart per ranking — the share of streams at 0, 1, 2, … viewers, with this stream's bucket highlighted.
+7. For categories, also ranks and charts **likes** (`rumble_votes`). The global `/browse/live` cards don't carry likes, so there is no global like rank.
+8. Compares viewers against live **Editor Picks** (`/editor-picks`): "better than X of Y live picks."
+
+If a stream is live but not yet listed, the rank is **estimated** — inserted by
+`watching_now` among the listed streams and shown as `~#N`. Refetch until Rumble
+lists it.
+
+---
+
+## Local JSON API
+
+The app serves a read-only API on the same port — useful for OBS overlays, bots, or scripts.
 
 | Method | Path | Role |
 | --- | --- | --- |
 | `GET` | `/api/health` | Is the server up, and is there a snapshot? |
-| `GET` | `/api/latest` | Full last payload (including catalogs) |
-| `GET` | `/api/summary` | Ranks, shares, likes — no catalog arrays |
-| `GET` | `/api/stream` | SSE: one `event: rank` JSON object per ingest |
-| `POST` | `/api/ingest` | Ranker only, localhost only |
-
-Example:
+| `GET` | `/api/version` | Name and version. |
+| `GET` | `/api/latest` | The full last payload, including catalog arrays. |
+| `GET` | `/api/summary` | Ranks, shares, likes — no catalog arrays. |
+| `GET` | `/api/stream` | SSE: one `event: rank` JSON object per ingest. |
+| `POST` | `/api/ingest` | Ranker only, localhost only. |
 
 ```bash
-curl -s http://127.0.0.1:8765/api/summary
+curl -s  http://127.0.0.1:8765/api/summary
 curl -sN http://127.0.0.1:8765/api/stream
 ```
 
-## Bookmarklet
+`/api/latest` and `/api/summary` return `404` until you have ranked something at
+least once. Turn on **Auto-refresh** in the UI to keep the snapshot warm.
 
-Open `index.html` from the extension tab (or any `http` server of this folder). Drag **Rank on Rumble** to the bookmarks bar. Open a livestream on rumble.com and click it.
+### Run it as a background service
 
-## What it measures
+A user unit is included for Linux:
 
-1. Resolve the URL to a numeric `video_id`, plus primary/secondary category slugs from the stream page.
-2. Walk `/browse/live` until there is no `rel=next` for **global** rank.
-3. Walk `/category/{slug}` live grids (`rum-videos-grid` JSON, `video_type=live`) for **category** rank. Secondary category is ranked the same way when present.
-4. Read exact viewers from the watching-now service.
-5. Report **#N of M** globally and in each category, using current `watching_now` order.
-6. Plot a **viewer mix** bar chart for each ranking: share of streams at 0, 1, 2, … viewers (then wider buckets), with this stream’s bucket marked.
-7. For **categories only**, also rank and chart **likes** (`rumble_votes` on the category live grid). Global `/browse/live` cards do not include likes.
-8. Compare viewers to **live Editor Picks** (`/editor-picks`): “better than X of Y live picks.”
+```bash
+mkdir -p ~/.config/systemd/user
+cp packaging/systemd/rumble-rank.service ~/.config/systemd/user/
+# edit ExecStart to point at your AppImage
+systemctl --user daemon-reload
+systemctl --user enable --now rumble-rank
+```
 
-If a stream is live but missing from a listing (not on `/browse/live` yet), rank is **estimated**: insert by `watching_now` among listed streams and show `~#N`. Refetch until Rumble lists it.
+---
+
+## Browser extension and bookmarklet
+
+The local app is the easy path — it proxies Rumble for you, so nothing else is
+needed. The extension and bookmarklet exist because they can read Rumble
+directly, without a running server.
+
+<details>
+<summary><strong>Load as an unpacked Chrome extension</strong></summary>
+
+This is not on the Chrome Web Store; you load the folder yourself.
+
+1. Open `chrome://extensions` (Edge: `edge://extensions`, Brave: `brave://extensions`).
+2. Turn on **Developer mode**, top right.
+3. Click **Load unpacked** and select the **`rumble_rank/web`** folder — the one that directly contains `manifest.json`.
+4. Click the puzzle-piece Extensions icon, pin **Rumble Rank**, then click its toolbar icon.
+
+Don't move or rename the folder afterwards, or Chrome disables the extension.
+After changing files, hit the reload arrow on `chrome://extensions`, then reopen the tab.
+
+Chrome will warn about developer-mode extensions on startup — expected, choose to keep them.
+It will also ask for access to `rumble.com`; ranking cannot fetch the live list without it.
+
+To get the JSON API alongside the extension, start `python3 -m rumble_rank` and
+leave **Publish to local API** ticked in the ranker tab. An extension cannot open
+a port itself.
+
+</details>
+
+<details>
+<summary><strong>Load in Firefox</strong></summary>
+
+1. Open `about:debugging#/runtime/this-firefox`.
+2. **Load Temporary Add-on…**
+3. Choose `manifest.json` inside `rumble_rank/web`.
+
+Temporary add-ons are removed when Firefox quits; load it again next time.
+
+</details>
+
+<details>
+<summary><strong>Bookmarklet</strong></summary>
+
+Open the app, then drag **Rank on Rumble** from the footer to your bookmarks bar.
+Open a livestream on rumble.com and click it. Because it runs *on* rumble.com,
+`/browse/live` is same-origin and no server or extension is needed.
+
+</details>
+
+---
+
+## Why a server at all?
+
+Rumble sends no CORS headers on the pages that hold the live catalog, so a plain
+webpage can't read them:
+
+| Surface | Readable from a random website? |
+| --- | --- |
+| `GET /browse/live?page=N` (the catalog) | **No** |
+| Stream page HTML | **No** |
+| `GET wn0.rumble.com/service.php?name=video.watching-now` | Yes |
+| `GET /embedJS/u3/?request=video&ver=2&v=` | Yes |
+
+Three ways around it, and this project ships all three: the local app proxies
+Rumble, the extension gets `host_permissions`, and the bookmarklet runs
+same-origin.
+
+Rumble's official [Live Stream API](https://rumble.support/help/how-to-use-rumble-s-live-stream-api)
+is keyed to *your own* stream and cannot list anyone else's, which is why none of
+this uses it.
+
+---
+
+## Building the releases
+
+Both artifacts build **from Linux** — nothing here is compiled, so the Windows
+package cross-builds without a Windows machine or a CI runner.
+
+```bash
+scripts/build-appimage.sh    # → dist/Rumble_Rank-<version>-x86_64.AppImage   (~20 MB)
+scripts/build-windows.sh     # → dist/RumbleRank-<version>-win64.zip          (~11 MB)
+```
+
+**AppImage** bundles a manylinux CPython via
+[python-appimage](https://github.com/niess/python-appimage), so it runs on any
+glibc 2.17+ x86_64 Linux with no Python installed. Build dependencies go into a
+throwaway venv under `build/`. Override the interpreter with
+`PYTHON_VERSION=3.11 scripts/build-appimage.sh`.
+
+**Windows** uses the official python.org
+[embeddable distribution](https://docs.python.org/3/using/windows.html#the-embeddable-package)
+— a relocatable CPython that needs no installer, no admin rights, and no
+compilation. The download is pinned by SHA256; building against a non-pinned
+`PYTHON_VERSION` skips verification and says so.
+
+Nothing is code-signed, so Windows SmartScreen will show a
+"Windows protected your PC" prompt on first run; users click *More info → Run
+anyway*. A plain `.bat` in a zip avoids the much noisier antivirus false
+positives that unsigned single-file PyInstaller builds attract.
+
+---
+
+## Layout
+
+```
+rumble_rank/
+  cli.py            argument parsing, browser launch, signal handling
+  server.py         HTTP server, Rumble proxy, JSON API
+  web/              UI + extension — one copy of every asset
+    index.html  app.js  app.css
+    manifest.json  background.js     load this folder as the extension
+    icons/
+packaging/
+  appimage/         AppImage recipe (desktop entry, entrypoint)
+  systemd/          user service unit
+scripts/
+  build-appimage.sh build-windows.sh
+  run-dev.sh
+  Rumble Rank.bat
+```
+
+---
+
+## License
+
+[MIT](LICENSE). Not affiliated with, endorsed by, or connected to Rumble.
+It reads only public pages, at the same rate a person clicking through them would.

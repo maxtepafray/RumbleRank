@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Rumble Rank
+GenericName=Livestream Ranker
+Comment=Rank a Rumble livestream among the streams that are live right now.
+Exec=rumble-rank
+Icon=rumble-rank
+Terminal=false
+Categories=Network;AudioVideo;
+Keywords=rumble;livestream;rank;viewers;
+StartupNotify=true

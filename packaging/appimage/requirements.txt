@@ -1,0 +1,2 @@
+# Rumble Rank depends only on the Python standard library.
+# The AppImage build installs the project itself from the repository root.

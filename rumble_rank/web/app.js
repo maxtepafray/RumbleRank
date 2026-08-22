@@ -1,8 +1,11 @@
-/* Rumble Rank — runs entirely in the browser.
+/* Rumble Rank — rank a Rumble livestream among the streams that are live now.
  *
- * Catalog HTML (/browse/live) has no CORS, so ranking only works when this
- * script can read rumble.com: an unpacked extension, or a bookmarklet
- * injected on a Rumble tab. embedJS + watching-now *do* allow CORS.
+ * Runs entirely in the browser. Catalog HTML (/browse/live) has no CORS, so
+ * ranking only works where this script can read rumble.com: the local app
+ * (which proxies), an unpacked extension, or the bookmarklet injected on a
+ * Rumble tab. embedJS + watching-now *do* allow CORS.
+ *
+ * https://github.com/maxtepafray/RumbleRank
  */
 (function (global) {
   "use strict";
@@ -13,6 +16,8 @@
     document.currentScript.src
       ? document.currentScript.src
       : "";
+
+  const VERSION = "0.9.0";
 
   const BASE = "https://rumble.com";
   const WATCHING_NOW = "https://wn0.rumble.com/service.php?name=video.watching-now";
@@ -981,15 +986,25 @@
       .replace(/"/g, "&quot;");
   }
 
+  const MARK_SVG = `
+    <svg viewBox="0 0 512 512" width="100%" height="100%" role="presentation" focusable="false">
+      <g fill="#1a2208">
+        <rect x="118" y="286" width="76" height="112" rx="18"/>
+        <rect x="218" y="196" width="76" height="202" rx="18"/>
+        <rect x="318" y="114" width="76" height="284" rx="18"/>
+      </g>
+      <circle cx="356" cy="88" r="31" fill="#ff5a36"/>
+    </svg>`;
+
   function uiTemplate(overlay) {
     return `
       <div class="rr ${overlay ? "rr-overlay" : ""}">
         ${overlay ? `<button type="button" class="rr-close" data-rr="close" aria-label="Close">×</button>` : ""}
         <header class="top">
           <div class="brand">
-            <span class="mark" aria-hidden="true"></span>
+            <span class="mark" aria-hidden="true">${MARK_SVG}</span>
             <div>
-              <p class="eyebrow">Rumble · live catalog</p>
+              <p class="eyebrow">Rumble Rank</p>
               <h1>Rank a livestream</h1>
             </div>
           </div>
@@ -1062,6 +1077,7 @@
         <footer>
           <p>Official Live Stream API is creator-only (<code>/-livestream-api/get-data</code>). Global rank uses <code>/browse/live</code>; category rank uses <code>/category/…</code> live grids.</p>
           <p>On a Rumble tab, use the <a data-rr="bookmark" href="#">Rank on Rumble</a> bookmarklet.</p>
+          <p class="version">Rumble Rank v${VERSION} — not affiliated with Rumble.</p>
         </footer>
       </div>`;
   }

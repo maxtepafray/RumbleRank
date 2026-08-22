@@ -4,8 +4,12 @@ __pycache__/
 venv/
 *.egg-info/
 .pytest_cache/
+
+# Build and packaging output
 dist/
 build/
+*.AppImage
+
 .DS_Store
 *.log
 .idea/

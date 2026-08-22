@@ -7,10 +7,13 @@ snapshots for GET /api/latest and GET /api/stream.
   GET  /                UI
   GET  /proxy?url=      rumble.com fetch (localhost only)
   GET  /api/health
+  GET  /api/version
   GET  /api/latest
   GET  /api/summary
   GET  /api/stream      SSE
   POST /api/ingest
+
+Run it with `python -m rumble_rank`; see rumble_rank/cli.py for options.
 """
 
 from __future__ import annotations
@@ -27,15 +30,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-HOST = "127.0.0.1"
-PORT = 8765
-ROOT = Path(__file__).resolve().parent
+from rumble_rank import APP_NAME, __version__
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
+
+#: Web assets live beside this module so that a packaged build (AppImage, wheel,
+#: zipapp) carries them along without a separate data path to configure.
+WEB_ROOT = Path(__file__).resolve().parent / "web"
+
 STATIC_NAMES = {
     "/": "index.html",
     "/index.html": "index.html",
     "/app.js": "app.js",
     "/app.css": "app.css",
+    "/favicon.ico": "icons/icon-32.png",
 }
+#: Anything under these prefixes is served straight from WEB_ROOT.
+STATIC_DIRS = ("icons/",)
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -150,9 +162,14 @@ def _broadcast(payload: dict) -> None:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "rumble-rank-api/0.1"
+    server_version = f"rumble-rank/{__version__}"
+    quiet = False
 
     def log_message(self, fmt: str, *args: object) -> None:
+        if not self.quiet:
+            print(f"{self.client_address[0]}  {fmt % args}")
+
+    def log_error(self, fmt: str, *args: object) -> None:
         print(f"{self.client_address[0]}  {fmt % args}")
 
     def _local(self) -> bool:
@@ -185,6 +202,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._proxy(parsed)
         if path in STATIC_NAMES:
             return self._static(STATIC_NAMES[path])
+        if path.startswith("/") and any(
+            path[1:].startswith(prefix) for prefix in STATIC_DIRS
+        ):
+            return self._static(path[1:])
+        if path == "/api/version":
+            return self._json(200, {"name": APP_NAME, "version": __version__})
         if path == "/api/health":
             with _lock:
                 has = _latest is not None
@@ -205,8 +228,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
     def _static(self, name: str) -> None:
-        file_path = ROOT / name
-        if not file_path.is_file():
+        file_path = (WEB_ROOT / name).resolve()
+        if not file_path.is_relative_to(WEB_ROOT) or not file_path.is_file():
             return self._json(404, {"error": f"missing {name}"})
         data = file_path.read_bytes()
         mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
@@ -285,17 +308,21 @@ class Handler(BaseHTTPRequestHandler):
                     _clients.remove(self)
 
 
-def main() -> None:
-    httpd = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"Rumble Rank  http://{HOST}:{PORT}")
-    print("  UI   /")
-    print("  API  /api/latest  /api/summary  /api/stream")
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        print("\nbye")
-        httpd.server_close()
+def build_server(
+    host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, *, quiet: bool = False
+) -> ThreadingHTTPServer:
+    """Bind and return the server. Raises OSError if the port is unavailable."""
+    handler = type("Handler", (Handler,), {"quiet": quiet})
+    httpd = ThreadingHTTPServer((host, port), handler)
+    httpd.daemon_threads = True
+    return httpd
+
+
+def main() -> int:
+    from rumble_rank.cli import main as cli_main
+
+    return cli_main()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

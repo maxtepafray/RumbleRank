@@ -1,0 +1,23 @@
+# Run Rumble Rank as a background service for your user.
+#
+#   mkdir -p ~/.config/systemd/user
+#   cp packaging/systemd/rumble-rank.service ~/.config/systemd/user/
+#   # edit ExecStart to point at your AppImage or installed entry point
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now rumble-rank
+#
+# The API then lives at http://127.0.0.1:8765/api/summary for OBS and scripts.
+
+[Unit]
+Description=Rumble Rank livestream ranker and local JSON API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/Applications/Rumble_Rank.AppImage --no-browser --quiet
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
