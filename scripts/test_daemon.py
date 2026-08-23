@@ -261,8 +261,14 @@ if not WRITABLE:
     ok("the login command is still well formed",
        "--daemon" in D.autostart_command(8800) and "--port 8800" in D.autostart_command(8800),
        D.autostart_command(8800))
-    ok("...quoting the interpreter against spaces in its path",
-       D.autostart_command(8800).count('"') == 2, D.autostart_command(8800))
+    # Every path in it is quoted: the usual home for a Python is under
+    # "Program Files", and one unquoted space there runs "C:\Program".
+    written_command = D.autostart_command(8800)
+    quoted = written_command.count('"')
+    ok("...quoting every path against spaces",
+       quoted >= 2 and quoted % 2 == 0, written_command)
+    ok("...including the launcher it points at",
+       '"' + str(D.windows_launcher(8800)) + '"' in written_command, written_command)
     written = None
 else:
     written = D.autostart_on(8800)
@@ -279,16 +285,56 @@ if WRITABLE:
 # A login session's PATH is not a shell's, so the interpreter must be spelt
 # out — quoted on Windows, where its path usually contains a space.
 command = D.autostart_command(8800)
-ok("the command names the interpreter by full path",
-   command.startswith('"') if WIN else command.startswith("/"), command)
+if WIN:
+    ok("the command quotes the interpreter", command.startswith('"'), command)
+else:
+    # It may be prefixed with env, to carry the source tree; either way the
+    # interpreter is named absolutely, never left to PATH.
+    ok("the command names the interpreter by full path",
+       f" {sys.executable} " in f" {command} ", command)
 told = D.autostart_command(1, python="/usr/bin/python3")
 ok("...and can be told a different one",
-   told.startswith('"/usr/bin/python3"' if WIN else "/usr/bin/python3"), told)
+   ('"/usr/bin/python3"' if WIN else "/usr/bin/python3") in told, told)
+ok("...never relying on PATH", " python3 -m" not in f" {command}", command)
 
 if WRITABLE:
+    # The test that matters, and the one whose absence let a broken login entry
+    # ship: not "does the string look right" but "does this command run". A
+    # source checkout is only importable because of where you started from, and
+    # a login session starts somewhere else entirely.
+    import shlex
+
+    if WIN:
+        launcher = D.windows_launcher(8800)
+        ok("a launcher script is written", launcher.exists(), launcher)
+        body = launcher.read_text()
+        ok("...and it makes the package importable",
+           "sys.path.insert" in body or D.source_root() is None, body)
+        ok("...with the path written once, not doubled",
+           "\\\\" not in body.replace("\\\\\\\\", ""), body)
+        run_argv = [D.windowless_python().replace("pythonw.exe", "python.exe"),
+                    str(launcher), "--version"]
+    else:
+        entry = written.read_text()
+        directory = next(
+            (line.split("=", 1)[1] for line in entry.splitlines()
+             if line.startswith("Path=")), None)
+        ok("the entry says where to run", bool(directory), entry)
+        # --version is acted on while the arguments are parsed, so this runs
+        # the real command and stops before it starts a server.
+        run_argv = shlex.split(D.autostart_command(8800)) + ["--version"]
+
+    # From a home directory, exactly as a login session would.
+    proof = subprocess.run(run_argv, capture_output=True, text=True,
+                           cwd=str(Path.home()), timeout=60)
+    ok("the login command runs from a login session's directory",
+       proof.returncode == 0, (proof.stdout + proof.stderr)[-200:])
+    ok("...and is this program", "Rumble Rank" in proof.stdout, proof.stdout[:120])
+
     ok("turning it off removes it", D.autostart_off() is True)
     ok("...and it reads as off", D.autostart_is_on() is False)
     ok("turning it off twice is not an error", D.autostart_off() is False)
+
 # Asking whether we start at login must never be what creates the key that
 # would say so.
 ok("asking does not create anything", D.autostart_is_on() is False)

@@ -545,9 +545,23 @@ Two details worth knowing, because both were bugs first:
   only a real instance has one, and an unrelated process holding that pid does
   not.
 
-Nothing is installed at login unless you ask: `autostart` writes an XDG desktop
-entry naming the interpreter by full path, because a login session's `PATH` is
-not the shell's and a virtualenv is on neither.
+Nothing is installed at login unless you ask. `autostart` writes an XDG desktop
+entry on Linux and an `HKCU\…\Run` value on Windows, and both name the
+interpreter by its full path — a login session's `PATH` is not the shell's, and
+a virtualenv is on neither.
+
+Run from a checkout rather than an install, the entry also has to say where the
+code is. `python -m rumble_rank` only works from a checkout because the current
+directory happens to be one, and a login session starts in your home directory:
+the entry carries `PYTHONPATH` on Linux, and points at a two-line launcher
+beside the state directory on Windows, where a `Run` value has nowhere to put a
+working directory.
+
+**At login, not at boot.** Both mechanisms run when you log in, which is what a
+tray icon needs — there is no session to put an icon in before that. To record
+without logging in at all, use a systemd *system* unit on Linux or a Task
+Scheduler task with an "At startup" trigger on Windows; recording works
+headlessly, but nothing running before a session exists can show a tray icon.
 
 A systemd user unit is also included, if you would rather have one:
 
@@ -579,6 +593,14 @@ hands pixels over anyway — three ascending bars, with a red dot while somethin
 is recording. The panel is never asked to poll: when the recording state
 changes the item emits `NewToolTip` and `NewIcon`, the menu emits
 `LayoutUpdated`, and the panel comes back for the new values.
+
+Windows 11 hides every tray icon it has not seen before, so a background app's
+first run looks exactly like one that failed to start. Rumble Rank asks to be
+shown: once the shell has accepted the icon it finds its own entry under
+`HKCU\Control Panel\NotifyIconSettings` — matched by the executable path
+recorded inside it, since the subkey is named by an undocumented hash — and
+sets `IsPromoted`. You can still drag it back into the overflow, and it will
+stay there.
 
 On Windows the same icon goes up through `Shell_NotifyIcon`, which needs a real
 window: the shell delivers clicks to a window procedure, so a program with no

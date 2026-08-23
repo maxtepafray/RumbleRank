@@ -424,9 +424,61 @@ Type=Application
 Name=Rumble Rank
 Comment=Rank Rumble livestreams, and keep recording them
 Exec={command}
+Path={directory}
 Terminal=false
 X-GNOME-Autostart-enabled=true
 """
+
+
+def source_root() -> Path | None:
+    """The directory that has to be importable, or None when it already is.
+
+    Run from a checkout, `python -m rumble_rank` only works because the current
+    directory happens to be the checkout. A login session's current directory
+    is the home directory, so the entry written from a source tree has to say
+    where the code is — the alternative is a login item that fails silently
+    every boot, which is worse than not offering one.
+    """
+    if getattr(sys, "frozen", False):
+        return None
+    root = Path(__file__).resolve().parent.parent
+    # Asking sys.path is the obvious check and the wrong one: it always
+    # contains wherever the process was started from, so a checkout looks
+    # installed exactly when the question is being asked from inside it.
+    # Where the package actually sits does not move.
+    if {"site-packages", "dist-packages"} & set(root.parts):
+        return None
+    return root
+
+
+def frozen_launcher() -> str | None:
+    """The packaged build's own path, when running from one."""
+    appimage = os.environ.get("APPIMAGE")
+    if appimage and Path(appimage).exists():
+        return appimage
+    if getattr(sys, "frozen", False):
+        return sys.executable
+    return None
+
+
+def windows_launcher(port: int) -> Path:
+    r"""A tiny script beside the state, so the registry value stays readable.
+
+    The Run value is a command line with nowhere to put a working directory,
+    and quoting a -c bootstrap into the registry is unreadable and fragile.
+    A two-line launcher says the same thing and can be looked at.
+    """
+    path = windows_dir() / "start.pyw"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    root = source_root()
+    lines = ["import sys"]
+    if root:
+        # repr already escapes the separators; an r-prefix on top of it would
+        # double them again.
+        lines.append(f"sys.path.insert(0, {str(root)!r})")
+    lines += ["from rumble_rank.cli import main", "sys.exit(main())"]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
 
 
 def autostart_command(port: int, *, python: str | None = None) -> str:
@@ -437,11 +489,20 @@ def autostart_command(port: int, *, python: str | None = None) -> str:
     on it at all. On Windows it is quoted, because the usual place for a Python
     is under "Program Files" and an unquoted space there runs "C:\Program".
     """
+    flags = f"--daemon --no-browser --port {port}"
+    packaged = frozen_launcher()
+    if packaged and not python:
+        return f'"{packaged}" {flags}' if WINDOWS else f"{packaged} {flags}"
     interpreter = python or (windowless_python() if WINDOWS else sys.executable)
-    tail = f"-m rumble_rank --daemon --no-browser --port {port}"
     if WINDOWS:
-        return f'"{interpreter}" {tail}'
-    return f"{interpreter} {tail}"
+        return f'"{interpreter}" "{windows_launcher(port)}" {flags}'
+    # Path= in the entry says the same thing, but only a launcher that honours
+    # it would hear — and a login item that works everywhere beats one that
+    # works wherever it happens to be started.
+    root = source_root()
+    if root:
+        return f"env PYTHONPATH={root} {interpreter} -m rumble_rank {flags}"
+    return f"{interpreter} -m rumble_rank {flags}"
 
 
 def _run_key():
@@ -467,7 +528,13 @@ def autostart_on(port: int, path: Path | None = None) -> Path:
         return autostart_file()
     path = path or autostart_file()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(DESKTOP_ENTRY.format(command=autostart_command(port)), encoding="utf-8")
+    path.write_text(
+        DESKTOP_ENTRY.format(
+            command=autostart_command(port),
+            directory=source_root() or Path.home(),
+        ),
+        encoding="utf-8",
+    )
     return path
 
 

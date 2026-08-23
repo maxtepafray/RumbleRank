@@ -23,6 +23,7 @@ Three details that are easy to get wrong and fatal when you do:
 from __future__ import annotations
 
 import ctypes
+import sys
 import threading
 import webbrowser
 from ctypes import wintypes
@@ -256,13 +257,78 @@ def make_icon(size: int, recording: bool):
         gdi32.DeleteObject(colour)
 
 
+#: Where Windows 11 remembers which tray icons are allowed on the taskbar.
+NOTIFY_SETTINGS = r"Control Panel\NotifyIconSettings"
+
+
+def promote_icon(executable: str | None = None) -> bool:
+    """Ask to sit on the taskbar rather than in the overflow behind the chevron.
+
+    Windows 11 hides every tray icon it has not seen before, which means a
+    background app's first run looks exactly like a background app that failed
+    to start. This sets the flag that says otherwise.
+
+    The subkey is named by an undocumented hash of the executable path, so
+    rather than trying to reproduce it, this finds the entry Windows itself
+    created when the icon was first added and matches it by the path recorded
+    inside. Nothing is created here: no icon shown, nothing to promote, and
+    this does nothing at all.
+
+    One honest limitation: when Rumble Rank runs from a plain Python, the path
+    recorded is pythonw.exe, which another Python tray program would share. It
+    matches the first such entry, which is ours in every case that matters and
+    is at worst a promotion someone else wanted anyway.
+    """
+    import winreg
+
+    wanted = (executable or sys.executable).lower()
+    try:
+        root = winreg.OpenKey(winreg.HKEY_CURRENT_USER, NOTIFY_SETTINGS, 0,
+                              winreg.KEY_READ)
+    except OSError:
+        return False
+    with root:
+        index = 0
+        while True:
+            try:
+                name = winreg.EnumKey(root, index)
+            except OSError:
+                return False
+            index += 1
+            try:
+                with winreg.OpenKey(root, name, 0,
+                                    winreg.KEY_READ | winreg.KEY_WRITE) as entry:
+                    path, _ = winreg.QueryValueEx(entry, "ExecutablePath")
+                    if str(path).lower() != wanted:
+                        continue
+                    promoted, _ = _read_dword(entry, "IsPromoted")
+                    if promoted == 1:
+                        return True  # already allowed; leave it alone
+                    winreg.SetValueEx(entry, "IsPromoted", 0, winreg.REG_DWORD, 1)
+                    return True
+            except OSError:
+                continue
+
+
+def _read_dword(key, name):
+    import winreg
+
+    try:
+        return winreg.QueryValueEx(key, name)
+    except OSError:
+        return (None, None)
+
+
 class WinTray:
     """The tray icon, and the hidden window that receives its clicks."""
 
     CLASS_NAME = "RumbleRankTray"
 
-    def __init__(self, url: str, *, status=None, on_quit=None, open_url=None) -> None:
+    def __init__(self, url: str, *, status=None, on_quit=None, open_url=None,
+                 promote: bool = True) -> None:
         self.url = url
+        #: Ask to be visible rather than hidden behind the overflow chevron.
+        self.promote = promote
         self._status = status or (lambda: {})
         self._on_quit = on_quit or (lambda: None)
         self._open = open_url or self._open_browser
@@ -437,6 +503,15 @@ class WinTray:
             if not self._notify(NIM_ADD):
                 self.failed = f"the shell refused the icon ({ctypes.get_last_error()})"
                 return
+            # Only now does the settings entry exist to be promoted, and the
+            # icon has to be re-added for the shell to act on it.
+            if self.promote:
+                try:
+                    if promote_icon():
+                        self._notify(NIM_DELETE)
+                        self._notify(NIM_ADD)
+                except OSError:
+                    pass  # a locked-down profile is not a reason to have no icon
         except Exception as broken:
             # Whatever went wrong, the caller has to hear about it: without
             # this the thread dies, _ready is set anyway, and start() cheerfully
