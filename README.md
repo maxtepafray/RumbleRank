@@ -33,7 +33,7 @@ page is *allowed* to do without a server behind it.
 | Reads Rumble directly (no proxy) | ✅ | — |
 | Local JSON API + SSE for OBS | with Full running | ✅ |
 | **Chat activity** — active chatters, engagement | — | ✅ |
-| **Stream timeline** — viewers and rank over time | — | ✅ |
+| **Stream timeline** — viewers and rank over time, past recordings, export | — | ✅ |
 | To install | load unpacked / drag a bookmarklet | download a build |
 
 Chat is the one hard split: Rumble's chat feed answers 403 to any browser
@@ -156,6 +156,8 @@ The app serves a read-only API on the same port — useful for OBS overlays, bot
 | `GET` | `/api/summary` | Ranks, shares, likes, chat activity — no catalog arrays. |
 | `GET` | `/api/chat` | Live chat activity for the tracked stream. |
 | `GET` | `/api/history` | Viewers, rank and chat over time for one stream. |
+| `GET` | `/api/histories` | Every stream with a stored timeline, each summarised. |
+| `GET` | `/api/history/export` | One timeline as CSV, JSON or JSONL. |
 | `GET` | `/api/stream` | SSE: one `event: rank` JSON object per ingest. |
 | `POST` | `/api/ingest` | Ranker only, localhost only. |
 
@@ -292,9 +294,56 @@ at startup (override with `--history-dir` or `RUMBLE_RANK_HISTORY_DIR`), so a
 points per stream, whichever comes first, and the 60 most recent streams. Pass
 `--no-history` to record nothing and write nothing.
 
-Query it with `minutes=` (a rolling window), `since=` (an epoch), `points=` (a
-cap — the series is thinned to fit, always keeping every rank point) and
-`video_id=` (defaults to the tracked stream).
+Query it with `minutes=` (a rolling window), `since=` and `until=` (epochs),
+`points=` (a cap — the series is thinned to fit, always keeping every rank point)
+and `video_id=` (defaults to the tracked stream).
+
+### Past recordings
+
+The **Recordings** tab beside the stream URL lists every stream with a stored
+timeline — newest first, with when it ran, how long for, its peak viewers, its
+best rank and how often it changed category. Pick one and it draws in the same
+chart, with the same metrics, ranges and tooltip. This works for streams that
+have *ended*, which is the one thing refreshing the page deliberately will not do.
+
+```bash
+curl -s http://127.0.0.1:8765/api/histories
+```
+
+A recording is named from what was recorded alongside it (`<video_id>.meta.json`,
+written on each rank and swept with its timeline). Recordings made before that
+existed list as `Video <id>` with their dates until the stream is ranked again.
+
+Nothing on disk says a stream *ended* — only that sampling stopped — so a
+recording nobody has added to for a few sample intervals is described in the past
+tense: `3.3 h of a 6h 49m run · 06:21 PM → 08:58 PM`. That first figure is what
+was recorded; the second is how long the stream had been going, since recording
+usually starts well after the stream did.
+
+`?history=<video_id>` opens a recording directly, and selecting one puts it in the
+address bar, so a refresh keeps you where you were.
+
+### Longer ranges
+
+The chart's ranges run **15m / 1h / 6h / 12h / 24h / All**. A day at 30-second
+sampling is 2,880 points; they are thinned to fit the chart, keeping every ranked
+point, so the shape survives even though the samples are not all drawn. "All" is
+bounded by retention, not by the chart.
+
+### Exporting
+
+**Export ▾** on the chart offers the whole run as CSV or JSON, and the range you
+are looking at as CSV:
+
+```bash
+curl -s "http://127.0.0.1:8765/api/history/export?video_id=443991722&format=csv" -o run.csv
+```
+
+`format=` is `csv`, `json` (what `/api/history` serves) or `jsonl` (the stored
+lines verbatim). Exports are not thinned unless you ask with `points=`. The CSV
+carries `t,iso,elapsed_seconds`, then the metrics, then one `rank:<slug>` column
+per category the stream was in — a sparse column per game rather than a guess at
+which category was the "real" one.
 
 ### Run it as a background service
 

@@ -12,8 +12,11 @@ const src = fs.readFileSync(target, "utf8");
 const loc = { hostname: "127.0.0.1", protocol: "http:" };
 const g = { location: loc };
 new Function("window", "location", src)(g, loc);
-const { historySvg, historyModel, nearestIndex, axisTicks, elapsedLabel, availableMetrics, logTicks, logBound, categorySwitches } =
-  g.RumbleRank;
+const {
+  historySvg, historyModel, nearestIndex, axisTicks, elapsedLabel, availableMetrics,
+  logTicks, logBound, categorySwitches, historyCaption, historyExportUrl,
+  primarySlugFromPoints, recordingLabel, seriesIsLive,
+} = g.RumbleRank;
 
 let fails = 0;
 const ok = (name, cond, extra) => {
@@ -438,5 +441,57 @@ ok("a time before the series clamps to the start", nearestIndex(real, T - 500) =
 ok("a time after it clamps to the end", nearestIndex(real, T + 5000) === real.length - 1);
 ok("an empty series has no nearest", nearestIndex([], 5) === -1);
 ok("x and timeAt are inverses", Math.abs(model.timeAt(model.x(T + 57)) - (T + 57)) < 0.01);
+
+// --- reading a recording rather than the live stream -------------------------
+// The tabs, the recordings list and the polling rules are DOM-bound and cannot
+// be reached from this harness (it fakes only window and location) — they are
+// covered by the manual pass in the plan's verification section.
+
+const RUN_START = T - 3600 * 6;
+const recorded = [];
+for (let i = 0; i < 400; i++) recorded.push({ t: T + i * 30, v: 30 + (i % 11) });
+recorded[0].r = 41;
+recorded[0].s = RUN_START;
+recorded[0].cp = "gaming";
+recorded[0].cr = { gaming: 6, "sea-of-stars": 2 };
+recorded[399].r = 38;
+
+const asLive = { points: recorded, started_at: RUN_START, last_at: T + 399 * 30, sample_seconds: 30, tracked: true, persisted: true };
+const asPast = { ...asLive, tracked: false };
+
+ok("a live stream is still running", historyCaption(asLive, { now: T + 399 * 30 + 20 }).startsWith("live since"));
+ok("a past recording ran, in the past tense", historyCaption(asPast, { now: T + 999999 }).includes(" run · "));
+ok("...and is not measured against the clock", !historyCaption(asPast, { now: T + 999999 }).includes("running"));
+ok("a partial recording says so", historyCaption(asPast, { now: T + 999999 }).startsWith("3.3 h of a "),
+   historyCaption(asPast, { now: T + 999999 }).slice(0, 40));
+ok("a whole run just says how long it ran",
+   historyCaption({ ...asPast, started_at: T - 10 }, { now: T + 999999 }).startsWith("ran "));
+ok("no NaN in any caption", !/NaN|Infinity|undefined/.test(
+  historyCaption(asPast, { now: T + 999999 }) + historyCaption(asLive, { now: T + 400 * 30 })));
+ok("a caption with no points is empty", historyCaption({ points: [] }, {}) === "");
+
+ok("sampling that stopped means it ended", seriesIsLive(asLive, T + 399 * 30 + 5000) === false);
+ok("...but a fresh sample means it is live", seriesIsLive(asLive, T + 399 * 30 + 20) === true);
+ok("a recording is never live", seriesIsLive(asPast, T + 399 * 30 + 5) === false);
+ok("nothing recorded is not live", seriesIsLive({ points: [] }, T) === false);
+
+ok("the primary slug comes from the points", primarySlugFromPoints(recorded) === "gaming");
+ok("...and is null when never recorded", primarySlugFromPoints([{ t: T, v: 1 }]) === null);
+
+ok("a recording is named", recordingLabel({ video_id: "1", title: "A stream" }) === "A stream");
+ok("...or identified", recordingLabel({ video_id: "443991722" }) === "Video 443991722");
+
+ok("export urls carry the stream", historyExportUrl("", "443991722", "csv").includes("video_id=443991722"));
+ok("...and the format", historyExportUrl("", "1", "json").includes("format=json"));
+ok("...and the window when there is one", historyExportUrl("", "1", "csv", { minutes: 1440 }).includes("minutes=1440"));
+ok("...and nothing when there is not", !historyExportUrl("", "1", "csv", {}).includes("minutes"));
+ok("an id that needs escaping is escaped", historyExportUrl("", "a b", "csv").includes("a%20b"));
+
+// A day of samples still has to draw.
+const day = [];
+for (let i = 0; i < 2880; i++) day.push({ t: T + i * 30, v: 500 + (i % 97), ...(i % 120 === 0 ? { r: 20 + (i % 5) } : {}) });
+const daySvg = historySvg(day, T, ["v", "r"]);
+ok("a 24h series renders", daySvg.includes("hs-line") && !/NaN/.test(daySvg));
+ok("...without a caterpillar of dots", !daySvg.includes("hs-dot"));
 
 process.exit(fails ? 1 : 0);

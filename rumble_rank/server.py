@@ -12,6 +12,8 @@ snapshots for GET /api/latest and GET /api/stream.
   GET  /api/summary
   GET  /api/chat        live chat activity for the tracked stream
   GET  /api/history     viewers, rank and chat over time for one stream
+  GET  /api/histories   every stream with a stored timeline
+  GET  /api/history/export  one timeline as csv, json or jsonl
   GET  /api/stream      SSE
   POST /api/ingest
 
@@ -20,6 +22,8 @@ Run it with `python -m rumble_rank`; see rumble_rank/cli.py for options.
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import mimetypes
 import ssl
@@ -124,6 +128,20 @@ def _record_snapshot(payload: dict) -> None:
             if cat.get("role") == "primary":
                 primary = cat["slug"]
     watching = payload.get("watching") or {}
+    labels = {}
+    for cat in payload.get("category_ranks") or []:
+        if cat.get("slug"):
+            labels[cat["slug"]] = cat.get("label") or cat["slug"]
+    _history.note(
+        video_id,
+        {
+            "title": stream.get("title"),
+            "channel": stream.get("channel_name"),
+            "url": stream.get("url"),
+            "slug": stream.get("slug"),
+            "categories": labels,
+        },
+    )
     chat = _chat_stats(payload.get("viewers")) or {}
     # A watcher that has not connected yet reports zeros; recording those would
     # draw a chat outage at the start of every stream that never happened.
@@ -283,6 +301,152 @@ def _summary(payload: dict) -> dict:
     }
 
 
+def _number(query: dict, name: str, fallback: float) -> float:
+    try:
+        return float((query.get(name) or [""])[0])
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _tracked_id() -> str:
+    with _lock:
+        return str(((_latest or {}).get("stream") or {}).get("video_id") or "")
+
+
+def _tracked_start() -> object:
+    with _lock:
+        return ((_latest or {}).get("watching") or {}).get("streamed_on_ts")
+
+
+def category_switches(points: list[dict]) -> list[dict]:
+    """Where the stream changed what it was filed under — swapping games,
+    usually. Derived from the points rather than stored separately: each ranked
+    point carries the categories it was ranked in."""
+    switches = []
+    previous = None
+    for point in points:
+        cats = point.get("cr")
+        if not isinstance(cats, dict):
+            continue
+        slugs = sorted(cats)
+        if previous is not None and slugs != previous:
+            switches.append(
+                {
+                    "t": point["t"],
+                    "added": [s for s in slugs if s not in previous],
+                    "removed": [s for s in previous if s not in slugs],
+                }
+            )
+        previous = slugs
+    return switches
+
+
+def history_payload(
+    store,
+    video_id: str,
+    *,
+    since: float = 0,
+    until: float = 0,
+    points: int = 600,
+    tracked: str = "",
+    latest_start: object = None,
+    sample_seconds: object = None,
+) -> dict:
+    """One stream's timeline, as /api/history serves it."""
+    series = store.series(video_id, since=since or None, limit=points or None)
+    if until:
+        series = [p for p in series if p.get("t", 0) <= until]
+    started_at = None
+    for point in reversed(series):
+        if point.get("s"):
+            started_at = point["s"]
+            break
+    # Only the tracked stream may borrow the live snapshot's start; a past
+    # recording that did so would be drawn against a run it was never part of.
+    if started_at is None and tracked and str(video_id) == str(tracked):
+        started_at = latest_start
+    return {
+        "video_id": str(video_id),
+        "tracked": bool(tracked) and str(video_id) == str(tracked),
+        "stream": store.meta(video_id),
+        "started_at": started_at,
+        "category_switches": category_switches(series),
+        "points": series,
+        "count": len(series),
+        "sample_seconds": sample_seconds,
+        "persisted": bool(store and not store.disabled),
+        "first_at": series[0]["t"] if series else None,
+        "last_at": series[-1]["t"] if series else None,
+    }
+
+
+def history_index(store, *, tracked: str = "", sample_seconds: object = None) -> dict:
+    """Every recording on disk, newest first, for the Recordings tab."""
+    streams = []
+    for entry in store.streams_detail():
+        entry["tracked"] = bool(tracked) and str(entry.get("video_id")) == str(tracked)
+        streams.append(entry)
+    return {
+        "tracked": tracked or None,
+        "sample_seconds": sample_seconds,
+        "persisted": bool(store and not store.disabled),
+        "count": len(streams),
+        "streams": streams,
+    }
+
+
+#: Fixed columns, in the order a spreadsheet reads best.
+CSV_COLUMNS = (
+    ("t", "t"),
+    ("v", "viewers"),
+    ("r", "rank"),
+    ("n", "catalog_size"),
+    ("l", "likes"),
+    ("c", "chatters"),
+    ("e", "engagement_percent"),
+    ("m", "messages_per_min"),
+    ("cp", "primary_category"),
+)
+
+
+def history_csv(points: list[dict]) -> str:
+    """A series as CSV: the fixed columns, then one per category seen.
+
+    A column per slug rather than "primary/sub" columns, because deciding which
+    is which lives in the chart's own logic; splitting them here would mean a
+    second copy of that judgement drifting out of step with the first.
+    """
+    slugs = []
+    for point in points:
+        for slug in sorted(point.get("cr") or {}):
+            if slug not in slugs:
+                slugs.append(slug)
+    started = None
+    for point in points:
+        if point.get("s"):
+            started = point["s"]
+            break
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(
+        ["t", "iso", "elapsed_seconds"]
+        + [name for _, name in CSV_COLUMNS if name != "t"]
+        + [f"rank:{slug}" for slug in slugs]
+    )
+    for point in points:
+        when = point.get("t")
+        row = [
+            when,
+            datetime.fromtimestamp(when, timezone.utc).isoformat() if when else "",
+            round(when - started, 1) if (when and started) else "",
+        ]
+        row += [point.get(key, "") for key, name in CSV_COLUMNS if name != "t"]
+        cats = point.get("cr") or {}
+        row += [cats.get(slug, "") for slug in slugs]
+        writer.writerow(row)
+    return buffer.getvalue()
+
+
 def _broadcast(payload: dict) -> None:
     line = f"event: rank\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
     blob = line.encode("utf-8")
@@ -315,12 +479,16 @@ class Handler(BaseHTTPRequestHandler):
     def _local(self) -> bool:
         return self.client_address[0] in {"127.0.0.1", "::1"}
 
-    def _send(self, status: int, body: bytes, content_type: str) -> None:
+    def _send(
+        self, status: int, body: bytes, content_type: str, headers: dict | None = None
+    ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Access-Control-Allow-Origin", "*")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -372,6 +540,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, stats)
         if path == "/api/history":
             return self._history(parsed)
+        if path == "/api/histories":
+            return self._histories(parsed)
+        if path == "/api/history/export":
+            return self._export(parsed)
         if path == "/api/stream":
             return self._sse()
         self._json(404, {"error": "not found"})
@@ -380,68 +552,80 @@ class Handler(BaseHTTPRequestHandler):
         if _history is None:
             return self._json(404, {"error": "history is off"})
         query = parse_qs(parsed.query)
-        video_id = (query.get("video_id") or [""])[0].strip()
-        if not video_id:
-            with _lock:
-                video_id = str(((_latest or {}).get("stream") or {}).get("video_id") or "")
+        video_id = (query.get("video_id") or [""])[0].strip() or _tracked_id()
         if not video_id:
             return self._json(404, {"error": "no stream tracked yet"})
-
-        def number(name: str, fallback):
-            try:
-                return float((query.get(name) or [""])[0])
-            except (TypeError, ValueError):
-                return fallback
-
-        window = number("minutes", 0)
-        since = number("since", 0) or (time.time() - window * 60 if window else 0)
-        points = _history.series(
-            video_id, since=since or None, limit=int(number("points", 600)) or None
+        window = _number(query, "minutes", 0)
+        payload = history_payload(
+            _history,
+            video_id,
+            since=_number(query, "since", 0) or (time.time() - window * 60 if window else 0),
+            until=_number(query, "until", 0),
+            points=int(_number(query, "points", 600)),
+            tracked=_tracked_id(),
+            latest_start=_tracked_start(),
+            sample_seconds=_sampler.every if _sampler else None,
         )
-        # Where the stream changed what it was filed under — swapping games,
-        # usually. Derived from the points rather than stored separately: each
-        # ranked point carries the categories it was ranked in.
-        switches = []
-        previous = None
-        for point in points:
-            cats = point.get("cr")
-            if not isinstance(cats, dict):
-                continue
-            slugs = sorted(cats)
-            if previous is not None and slugs != previous:
-                switches.append(
-                    {
-                        "t": point["t"],
-                        "added": [s for s in slugs if s not in previous],
-                        "removed": [s for s in previous if s not in slugs],
-                    }
-                )
-            previous = slugs
+        self._json(200, payload)
 
-        # The most recent start we know of: from the points themselves, else the
-        # snapshot in hand.
-        started_at = None
-        for point in reversed(points):
-            if point.get("s"):
-                started_at = point["s"]
-                break
-        if started_at is None:
-            with _lock:
-                started_at = ((_latest or {}).get("watching") or {}).get("streamed_on_ts")
+    def _histories(self, parsed) -> None:
+        if _history is None:
+            return self._json(404, {"error": "history is off"})
         self._json(
             200,
-            {
-                "video_id": video_id,
-                "started_at": started_at,
-                "category_switches": switches,
-                "points": points,
-                "count": len(points),
-                "sample_seconds": _sampler.every if _sampler else None,
-                "persisted": bool(_history and not _history.disabled),
-                "first_at": points[0]["t"] if points else None,
-                "last_at": points[-1]["t"] if points else None,
-            },
+            history_index(
+                _history,
+                tracked=_tracked_id(),
+                sample_seconds=_sampler.every if _sampler else None,
+            ),
         )
+
+    def _export(self, parsed) -> None:
+        if _history is None:
+            return self._json(404, {"error": "history is off"})
+        query = parse_qs(parsed.query)
+        video_id = (query.get("video_id") or [""])[0].strip() or _tracked_id()
+        if not video_id:
+            return self._json(404, {"error": "no stream tracked yet"})
+        shape = ((query.get("format") or ["csv"])[0]).strip().lower()
+        if shape not in {"csv", "json", "jsonl"}:
+            return self._json(400, {"error": "format must be csv, json or jsonl"})
+        window = _number(query, "minutes", 0)
+        since = _number(query, "since", 0) or (time.time() - window * 60 if window else 0)
+        until = _number(query, "until", 0)
+        # An export is not a chart: no thinning unless it is asked for.
+        limit = int(_number(query, "points", 0))
+        points = _history.series(video_id, since=since or None, limit=limit or None)
+        if until:
+            points = [p for p in points if p.get("t", 0) <= until]
+        if not points:
+            return self._json(404, {"error": "nothing recorded for that stream"})
+        meta = _history.meta(video_id)
+        stem = str(meta.get("slug") or video_id)
+        when = datetime.fromtimestamp(points[-1]["t"], timezone.utc).strftime("%Y%m%d-%H%M")
+        name = f"rumble-rank-{stem}-{when}.{shape}"
+        if shape == "csv":
+            body = history_csv(points).encode("utf-8")
+            ctype = "text/csv; charset=utf-8"
+        elif shape == "jsonl":
+            body = ("\n".join(json.dumps(p, separators=(",", ":")) for p in points) + "\n").encode(
+                "utf-8"
+            )
+            ctype = "application/x-ndjson; charset=utf-8"
+        else:
+            payload = history_payload(
+                _history,
+                video_id,
+                since=since,
+                until=until,
+                points=limit,
+                tracked=_tracked_id(),
+                latest_start=_tracked_start(),
+                sample_seconds=_sampler.every if _sampler else None,
+            )
+            body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+            ctype = "application/json; charset=utf-8"
+        self._send(200, body, ctype, {"Content-Disposition": f'attachment; filename="{name}"'})
 
     def _static(self, name: str) -> None:
         file_path = (WEB_ROOT / name).resolve()

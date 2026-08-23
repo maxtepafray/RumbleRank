@@ -1760,6 +1760,96 @@
     }</p>`;
   }
 
+  /** The primary category slug a series last recorded, for old histories. */
+  function primarySlugFromPoints(points) {
+    for (let i = (points || []).length - 1; i >= 0; i--) {
+      if (points[i].cp) return points[i].cp;
+    }
+    return null;
+  }
+
+  /** A recording's name for a list row: what it was called, else its id. */
+  function recordingLabel(entry) {
+    if (!entry) return "";
+    return entry.title || `Video ${entry.video_id}`;
+  }
+
+  /* Sampling stopping is all we know; nothing on disk says a stream ended. A
+   * series nobody has added to in a few sample intervals is treated as over,
+   * which is wrong for a few minutes after a server restart and right for
+   * everything that actually finished. */
+  function seriesIsLive(series, now) {
+    if (!series || !series.last_at) return false;
+    if (series.tracked === false) return false;
+    const gap = Math.max(5 * (series.sample_seconds || 30), 300);
+    return (now || Date.now() / 1000) - series.last_at <= gap;
+  }
+
+  /* The line under the chart heading. Pure so it can be tested without a DOM,
+   * and so an ended run never has its length measured against the clock. */
+  function historyCaption(series, opts) {
+    const options = opts || {};
+    const points = (series && series.points) || [];
+    if (!points.length) return "";
+    const now = options.now || Date.now() / 1000;
+    const live = options.live != null ? options.live : seriesIsLive(series, now);
+    const startedAt = series.started_at || null;
+    const first = points[0].t;
+    const last = points[points.length - 1].t;
+    const bits = [];
+    const spanLabel = (seconds) => {
+      const mins = Math.round(seconds / 60);
+      return mins < 60 ? `${mins} min` : `${(mins / 60).toFixed(1)} h`;
+    };
+    /* Recording usually starts after the stream did — the app has to be told
+     * about it first — so the run and what we have of it are different lengths
+     * and saying only one of them is misleading. */
+    const partial = startedAt && first - startedAt > 120;
+    if (startedAt) {
+      if (live) {
+        bits.push(`live since ${clockAt(startedAt)} · running ${elapsedLabel(now - startedAt)}`);
+      } else if (partial) {
+        bits.push(
+          `${spanLabel(last - first)} of a ${elapsedLabel(last - startedAt)} run · ${clockAt(first)} → ${clockAt(last)}`
+        );
+      } else {
+        bits.push(`ran ${elapsedLabel(last - startedAt)} · ${clockAt(startedAt)} → ${clockAt(last)}`);
+      }
+    } else if (!live) {
+      bits.push(`${clockAt(first)} → ${clockAt(last)}`);
+    }
+    bits.push(
+      partial && !live
+        ? `${fmt(points.length)} samples`
+        : `${fmt(points.length)} samples over ${spanLabel(last - first)}`
+    );
+    const viewers = points.filter((p) => p.v != null).map((p) => p.v);
+    if (viewers.length) bits.push(`peak ${fmt(Math.max(...viewers))} watching`);
+    const ranks = points.filter((p) => p.r != null).map((p) => p.r);
+    if (ranks.length) bits.push(`best #${fmt(Math.min(...ranks))} global`);
+    const switched = categorySwitches(points, options.categoryLabels);
+    if (switched.length) {
+      const lastSwitch = switched[switched.length - 1];
+      bits.push(
+        switched.length === 1
+          ? `switched to ${lastSwitch.added.join(", ") || "another category"} at ${clockAt(lastSwitch.t)}`
+          : `${switched.length} category switches, last at ${clockAt(lastSwitch.t)}`
+      );
+    }
+    if (series.persisted === false) bits.push("not being saved to disk");
+    return bits.join(" · ");
+  }
+
+  /** Where to download a recording from. `window` limits it to what is on screen. */
+  function historyExportUrl(base, videoId, format, window) {
+    const query = [`video_id=${encodeURIComponent(videoId || "")}`, `format=${format || "csv"}`];
+    const limits = window || {};
+    if (limits.minutes) query.push(`minutes=${limits.minutes}`);
+    if (limits.since) query.push(`since=${limits.since}`);
+    if (limits.until) query.push(`until=${limits.until}`);
+    return `${base || ""}/api/history/export?${query.join("&")}`;
+  }
+
   function clockAt(epoch, withSeconds) {
     return new Date(epoch * 1000).toLocaleTimeString(
       [],
@@ -1918,6 +2008,10 @@
           <p class="live-meta" data-rr="liveMeta"></p>
         </header>
         <div class="install" data-rr="install" hidden></div>
+        <div class="mode-tabs" data-rr="modeTabs" hidden>
+          <button type="button" class="tab-btn active" data-mode="rank">Rank a stream</button>
+          <button type="button" class="tab-btn" data-mode="recordings">Recordings</button>
+        </div>
         <form class="search" data-rr="form">
           <label for="rr-url">Stream URL</label>
           <div class="row">
@@ -1947,6 +2041,13 @@
             <span data-rr="apiLabel">offline</span>
           </label>
         </form>
+        <section class="recordings" data-rr="recordingsWrap" hidden>
+          <div class="charts-head">
+            <h3>Recordings</h3>
+            <p data-rr="recordingsNote"></p>
+          </div>
+          <ol class="recording-list" data-rr="recordingList"></ol>
+        </section>
         <div class="progress" data-rr="progress" hidden>
           <div class="progress-track">
             <div class="progress-fill" data-rr="progressFill"></div>
@@ -1974,20 +2075,6 @@
             </div>
             <ul class="stats" data-rr="chatStats"></ul>
           </section>
-          <section class="history" data-rr="historyWrap" hidden>
-            <div class="charts-head">
-              <h3>Over this stream</h3>
-              <p data-rr="historyNote"></p>
-            </div>
-            <div class="history-controls">
-              <div class="history-ranges" data-rr="historyRange"></div>
-              <details class="metric-picker" data-rr="historyMetrics">
-                <summary>Metrics</summary>
-                <div class="metric-list" data-rr="historyMetricList"></div>
-              </details>
-            </div>
-            <div class="history-chart" data-rr="historyChart"></div>
-          </section>
           <section class="charts">
             <div class="charts-head">
               <h3>Viewer and like mix</h3>
@@ -2005,6 +2092,30 @@
             </div>
             <ol class="board" data-rr="board"></ol>
           </div>
+        </section>
+        <section class="history" data-rr="historyWrap" hidden>
+          <div class="charts-head">
+            <h3 data-rr="historyTitle">Over this stream</h3>
+            <p data-rr="historyNote"></p>
+          </div>
+          <div class="history-controls">
+            <div class="history-ranges" data-rr="historyRange"></div>
+            <div class="history-tools">
+              <details class="metric-picker" data-rr="historyMetrics">
+                <summary>Metrics</summary>
+                <div class="metric-list" data-rr="historyMetricList"></div>
+              </details>
+              <details class="metric-picker" data-rr="historyExport" hidden>
+                <summary>Export</summary>
+                <div class="metric-list">
+                  <a class="metric-item" data-rr="exportCsv" download>Whole run as CSV</a>
+                  <a class="metric-item" data-rr="exportJson" download>Whole run as JSON</a>
+                  <a class="metric-item" data-rr="exportView" download>This view as CSV</a>
+                </div>
+              </details>
+            </div>
+          </div>
+          <div class="history-chart" data-rr="historyChart"></div>
         </section>
         <footer>
           <p>Official Live Stream API is creator-only (<code>/-livestream-api/get-data</code>). Global rank uses <code>/browse/live</code>; category rank uses <code>/category/…</code> live grids.</p>
@@ -2033,6 +2144,8 @@
     const noPicksBox = $("noPicks");
     const chatWrap = $("chatWrap");
     const historyWrap = $("historyWrap");
+    const modeTabs = $("modeTabs");
+    const recordingsWrap = $("recordingsWrap");
     const apiDot = $("apiDot");
     const apiLabel = $("apiLabel");
     let rawPayload = null;
@@ -2049,6 +2162,11 @@
     let pendingHistory = null;
     let historyMetrics = null;
     let lastHistory = null;
+    /* null = follow the stream being tracked; otherwise the recording being
+     * read, which has no rank payload behind it. */
+    let historyView = null;
+    let recordings = null;
+    let mode = "rank";
 
     function storageGet(key, fallback) {
       try {
@@ -2604,6 +2722,8 @@
       { label: "15m", minutes: 15 },
       { label: "1h", minutes: 60 },
       { label: "6h", minutes: 360 },
+      { label: "12h", minutes: 720 },
+      { label: "24h", minutes: 1440 },
       { label: "All", minutes: 0 },
     ];
 
@@ -2626,15 +2746,19 @@
       if (!historyWrap) return;
       let series = null;
       try {
-        const id = lastPayload && lastPayload.stream && lastPayload.stream.video_id;
-        const query = `points=400${historyMinutes ? `&minutes=${historyMinutes}` : ""}${id ? `&video_id=${id}` : ""}`;
+        const id = historyVideoId();
+        /* A day of samples is 2,880 points; give a long window more of them. */
+        const cap = historyMinutes >= 720 ? 1200 : 400;
+        const query = `points=${cap}${historyMinutes ? `&minutes=${historyMinutes}` : ""}${id ? `&video_id=${id}` : ""}`;
         const res = await fetch(`${localApiBase()}/api/history?${query}`);
         if (res.ok) series = await res.json();
       } catch {
         series = null;
       }
       renderHistory(series);
-      historyTimer = setTimeout(pollHistory, HISTORY_POLL_MS);
+      /* A finished recording will not change; re-arming would leak a timer per
+       * selection and ask the server the same question forever. */
+      if (followingTracked()) historyTimer = setTimeout(pollHistory, HISTORY_POLL_MS);
     }
 
     function enabledMetrics() {
@@ -2753,8 +2877,21 @@
 
     /* The server reports when the stream went live; a rank we already hold
      * knows too. Either way it is only meaningful for the stream on screen. */
-    /* slug -> the label Rumble shows, from the rank we already have. */
+    function historyVideoId() {
+      if (historyView) return historyView.video_id;
+      return (lastPayload && lastPayload.stream && lastPayload.stream.video_id) || null;
+    }
+
+    function followingTracked() {
+      return !historyView;
+    }
+
+    /* slug -> the label Rumble shows. From the rank in hand while following the
+     * tracked stream; from what the recording remembers otherwise. */
     function categoryLabels() {
+      if (historyView) {
+        return (lastHistory && lastHistory.stream && lastHistory.stream.categories) || {};
+      }
       const out = {};
       for (const cat of (lastPayload && lastPayload.category_ranks) || []) {
         if (cat.slug) out[cat.slug] = cat.label || cat.slug;
@@ -2763,6 +2900,9 @@
     }
 
     function currentPrimarySlug() {
+      if (historyView) {
+        return primarySlugFromPoints((lastHistory && lastHistory.points) || []);
+      }
       const cats = (lastPayload && lastPayload.category_ranks) || [];
       const primary = cats.find((cat) => cat.role === "primary");
       return (primary && primary.slug) || null;
@@ -2771,8 +2911,166 @@
     function historyStart(series) {
       const fromServer = series && series.started_at;
       if (fromServer) return fromServer;
+      if (!followingTracked()) return null;
       const watching = lastPayload && lastPayload.watching;
       return (watching && watching.streamed_on_ts) || null;
+    }
+
+    /* Two modes on one page: ranking a stream, and reading one that was
+     * recorded earlier. Only Full has a server to ask, so Lite never sees the
+     * tabs at all. */
+    function setMode(next) {
+      mode = next === "recordings" ? "recordings" : "rank";
+      if (modeTabs) {
+        modeTabs.querySelectorAll("[data-mode]").forEach((btn) => {
+          btn.classList.toggle("active", btn.getAttribute("data-mode") === mode);
+        });
+      }
+      const ranking_ = mode === "rank";
+      if (form) form.hidden = !ranking_;
+      if (recordingsWrap) recordingsWrap.hidden = ranking_;
+      /* The hero, scores, chat and leaderboard all describe a live rank, which
+       * a recording does not have — so they go with the Rank tab. */
+      if (resultEl) resultEl.hidden = !ranking_ || !lastPayload;
+      if (ranking_) {
+        /* Back to the stream being tracked — that is what this tab is about. */
+        showTrackedHistory();
+      } else {
+        /* The chart stays put if a recording is already open; otherwise there
+         * is nothing to draw until one is picked. */
+        if (historyWrap && !historyView) historyWrap.hidden = true;
+        loadRecordings();
+      }
+    }
+
+    async function loadRecordings() {
+      if (!recordingsWrap) return;
+      const note = $("recordingsNote");
+      const list = $("recordingList");
+      try {
+        const res = await fetch(`${localApiBase()}/api/histories`);
+        recordings = res.ok ? await res.json() : null;
+      } catch {
+        recordings = null;
+      }
+      if (!recordings) {
+        list.innerHTML = "";
+        note.textContent = isFull()
+          ? "Could not read the recordings — is the local app still running?"
+          : "Recordings are a Full feature: the local app is what does the recording.";
+        return;
+      }
+      const streams = recordings.streams || [];
+      note.textContent = streams.length
+        ? `${fmt(streams.length)} recorded ${streams.length === 1 ? "stream" : "streams"}${
+            recordings.persisted ? "" : " · not being saved to disk"
+          }`
+        : "Nothing recorded yet — rank a stream and its timeline starts here.";
+      list.innerHTML = streams.map(recordingRow).join("");
+      list.querySelectorAll("[data-recording]").forEach((row) => {
+        row.addEventListener("click", () => openRecording(row.getAttribute("data-recording")));
+      });
+    }
+
+    function recordingRow(entry) {
+      const when = entry.first_at ? new Date(entry.first_at * 1000) : null;
+      const day = when
+        ? when.toLocaleDateString([], { day: "numeric", month: "short" })
+        : "unknown date";
+      const facts = [
+        `${day} ${when ? clockAt(entry.first_at) : ""}`.trim(),
+        entry.duration_seconds ? elapsedLabel(entry.duration_seconds) : null,
+        entry.peak_viewers != null ? `peak ${fmt(entry.peak_viewers)}` : null,
+        entry.best_rank != null ? `best #${fmt(entry.best_rank)}` : null,
+        entry.category_switches ? `${entry.category_switches} switches` : null,
+      ].filter(Boolean);
+      return `<li class="${entry.tracked ? "tracked" : ""}">
+        <button type="button" class="recording" data-recording="${escapeHtml(entry.video_id)}">
+          <strong>${escapeHtml(recordingLabel(entry))}${
+            entry.tracked ? ' <span class="edition">live</span>' : ""
+          }</strong>
+          <span>${escapeHtml(facts.join(" · "))}</span>
+        </button>
+        ${
+          entry.url
+            ? `<a class="text-btn" href="${escapeHtml(entry.url)}" target="_blank" rel="noopener">Open</a>`
+            : ""
+        }
+      </li>`;
+    }
+
+    function openRecording(videoId) {
+      const entry = ((recordings && recordings.streams) || []).find(
+        (row) => String(row.video_id) === String(videoId)
+      );
+      if (!entry) return;
+      /* The stream being tracked is not a past recording — reading it is just
+       * the normal live view. */
+      historyView = entry.tracked ? null : entry;
+      lastHistory = null;
+      readingHistory = false;
+      pendingHistory = null;
+      /* Stay on the Recordings tab: the list is the context for what is being
+       * read, and bouncing back to the ranking form loses that. */
+      if (historyView) {
+        if (resultEl) resultEl.hidden = true;
+        rememberHistoryLink(videoId);
+      } else {
+        setMode("rank");
+      }
+      renderRangeButtons();
+      historyWrap.hidden = false;
+      stopHistoryPolling();
+      pollHistory();
+      historyWrap.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+
+    function showTrackedHistory() {
+      const wasReading = !!historyView;
+      historyView = null;
+      if (wasReading) {
+        lastHistory = null;
+        rememberHistoryLink(null);
+      }
+      if (resultEl) resultEl.hidden = !lastPayload;
+      if (historyWrap) historyWrap.hidden = !lastPayload;
+      stopHistoryPolling();
+      if (lastPayload) startHistoryPolling();
+    }
+
+    /* Survives a refresh, but is not remembered beyond the session: a sticky
+     * past-stream view is exactly the "looks live but isn't" confusion that
+     * resuming was written to avoid. */
+    function rememberHistoryLink(videoId) {
+      try {
+        const url = new URL(location.href);
+        if (videoId) url.searchParams.set("history", videoId);
+        else url.searchParams.delete("history");
+        history.replaceState(null, "", url);
+      } catch {
+        /* a bookmarklet on a page that forbids it — the view still works */
+      }
+    }
+
+    function renderExportLinks(series) {
+      const wrap = $("historyExport");
+      if (!wrap) return;
+      const id = historyVideoId();
+      if (!isFull() || !id || !series || !(series.points || []).length) {
+        wrap.hidden = true;
+        return;
+      }
+      wrap.hidden = false;
+      const base = localApiBase();
+      const csv = $("exportCsv");
+      const json = $("exportJson");
+      const view = $("exportView");
+      if (csv) csv.href = historyExportUrl(base, id, "csv");
+      if (json) json.href = historyExportUrl(base, id, "json");
+      if (view) {
+        view.href = historyExportUrl(base, id, "csv", { minutes: historyMinutes || 0 });
+        view.hidden = !historyMinutes;
+      }
     }
 
     function renderRangeButtons() {
@@ -2805,7 +3103,7 @@
       const note = $("historyNote");
       const chart = $("historyChart");
       if (!series) {
-        historyWrap.hidden = !lastPayload;
+        historyWrap.hidden = !lastPayload && !historyView;
         if (!historyWrap.hidden) {
           chart.innerHTML = "";
           note.textContent = isFull()
@@ -2833,33 +3131,18 @@
         currentPrimarySlug()
       );
       wireHistoryHover(chart, points, startedAt);
-      const viewers = points.filter((p) => p.v != null);
-      const ranks = points.filter((p) => p.r != null);
-      const span = Math.round((points[points.length - 1].t - points[0].t) / 60);
-      const bits = [`${fmt(points.length)} samples over ${span < 60 ? `${span} min` : `${(span / 60).toFixed(1)} h`}`];
-      if (startedAt) {
-        bits.unshift(
-          `live since ${clockAt(startedAt)} · running ${elapsedLabel(Date.now() / 1000 - startedAt)}`
-        );
+      const live = followingTracked() && seriesIsLive(series);
+      const title = $("historyTitle");
+      if (title) {
+        title.textContent = historyView
+          ? `Past recording · ${recordingLabel(historyView)}`
+          : "Over this stream";
       }
-      if (viewers.length) {
-        const vs = viewers.map((p) => p.v);
-        bits.push(`peak ${fmt(Math.max(...vs))} watching`);
-      }
-      if (ranks.length) {
-        bits.push(`best #${Math.min(...ranks.map((p) => p.r))} global`);
-      }
-      const switched = categorySwitches(points, categoryLabels());
-      if (switched.length) {
-        const last = switched[switched.length - 1];
-        bits.push(
-          switched.length === 1
-            ? `switched to ${last.added.join(", ") || "another category"} at ${clockAt(last.t)}`
-            : `${switched.length} category switches, last at ${clockAt(last.t)}`
-        );
-      }
-      if (!series.persisted) bits.push("not being saved to disk");
-      note.textContent = bits.join(" · ");
+      renderExportLinks(series);
+      note.textContent = historyCaption(series, {
+        categoryLabels: categoryLabels(),
+        live,
+      });
     }
 
     /* Follow the cursor along the timeline: nearest sample wins, the guide and
@@ -3188,6 +3471,12 @@
         if (autoBox && autoBox.checked) scheduleAuto();
       });
     }
+    if (modeTabs && isFull()) {
+      modeTabs.hidden = false;
+      modeTabs.querySelectorAll("[data-mode]").forEach((btn) => {
+        btn.addEventListener("click", () => setMode(btn.getAttribute("data-mode")));
+      });
+    }
     if (noPicksBox) {
       noPicksBox.checked = storageGet("rr-no-picks", "") === "1";
       noPicksBox.addEventListener("change", () => {
@@ -3227,7 +3516,7 @@
 
     if (canReadCatalog()) renderMeta(null);
     wireBookmarklet(root);
-    return { urlInput, runRank, resumeLast, root, install };
+    return { urlInput, runRank, resumeLast, setMode, openRecording, loadRecordings, root, install };
   }
 
   async function wireBookmarklet(root) {
@@ -3270,6 +3559,9 @@
     if (params.get("url")) {
       ui.urlInput.value = params.get("url");
       ui.runRank(params.get("url"));
+    } else if (params.get("history")) {
+      /* A link straight to a recording, so a refresh keeps you where you were. */
+      ui.loadRecordings().then(() => ui.openRecording(params.get("history")));
     } else if (params.get("resume") !== "0") {
       /* ?resume=0 for anyone who wants a blank page back. */
       ui.resumeLast();
@@ -3335,6 +3627,12 @@
     historyModel,
     availableMetrics,
     categoryContext,
+    historyCaption,
+    historyExportUrl,
+    primarySlugFromPoints,
+    recordingLabel,
+    seriesIsLive,
+    clockAt,
     categorySwitches,
     logTicks,
     logBound,

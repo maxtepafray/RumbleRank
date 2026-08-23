@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -35,6 +36,9 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
+
+#: A stream key becomes a filename, so it may only be what a video id can be.
+SAFE_KEY = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 #: How often the sampler records viewers and chat for the tracked stream.
 SAMPLE_SECONDS = 30
@@ -58,6 +62,17 @@ def default_dir() -> Path:
 
 def _now() -> float:
     return time.time()
+
+
+def _safe_key(video_id: object) -> str | None:
+    """A stream id fit to be part of a path, or None.
+
+    Ids arrive from a query string and end up interpolated into a filename, so
+    anything that could climb out of the data directory is refused outright
+    rather than sanitised into something that still resolves.
+    """
+    key = str(video_id if video_id is not None else "").strip()
+    return key if SAFE_KEY.match(key) else None
 
 
 def watching_now(video_id: int | str, opener=None) -> int | None:
@@ -95,6 +110,9 @@ class HistoryStore:
         self._lock = threading.Lock()
         self._points: dict[str, list[dict]] = {}
         self._loaded: set[str] = set()
+        self._meta: dict[str, dict] = {}
+        self._meta_loaded: set[str] = set()
+        self._digests: dict[str, tuple] = {}
         if persist:
             try:
                 self.dir.mkdir(parents=True, exist_ok=True)
@@ -105,6 +123,9 @@ class HistoryStore:
 
     def _path(self, key: str) -> Path:
         return self.dir / f"{key}.jsonl"
+
+    def _meta_path(self, key: str) -> Path:
+        return self.dir / f"{key}.meta.json"
 
     def _load(self, key: str) -> list[dict]:
         """Read a stream's file once per process, pruning as it goes."""
@@ -171,12 +192,16 @@ class HistoryStore:
                 stale.unlink()
             except OSError:
                 pass
+            try:  # its name goes with it
+                self._meta_path(stale.stem).unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # --------------------------------------------------------------- record
 
     def record(self, video_id: object, point: dict) -> dict | None:
         """Store one sample. Keys with no value are dropped, not stored as null."""
-        key = str(video_id or "").strip()
+        key = _safe_key(video_id)
         if not key:
             return None
         entry = {"t": round(point.get("t") or _now(), 1)}
@@ -206,7 +231,7 @@ class HistoryStore:
     def series(
         self, video_id: object, *, since: float | None = None, limit: int | None = None
     ) -> list[dict]:
-        key = str(video_id or "").strip()
+        key = _safe_key(video_id)
         if not key:
             return []
         with self._lock:
@@ -236,17 +261,166 @@ class HistoryStore:
         return ordered + [k for k in keys if k not in known]
 
     def forget(self, video_id: object) -> None:
-        key = str(video_id or "").strip()
+        key = _safe_key(video_id)
         if not key:
             return
         with self._lock:
             self._points.pop(key, None)
             self._loaded.discard(key)
+        with self._lock:
+            self._meta.pop(key, None)
+            self._meta_loaded.discard(key)
+            self._digests.pop(key, None)
         if not self.disabled:
             try:
                 self._path(key).unlink(missing_ok=True)
+                self._meta_path(key).unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+    # ------------------------------------------------------------- identity
+
+    #: What a recording is allowed to remember about itself.
+    META_FIELDS = ("title", "channel", "url", "slug")
+
+    def note(self, video_id: object, meta: dict) -> dict:
+        """Remember what a stream is called, so a recording is not just an id.
+
+        Called on every ingest, so it only writes when something actually
+        changed — a title is stable for hours and the disk should not be
+        touched every thirty seconds to say so. Categories accumulate rather
+        than replace: a game the stream has since left keeps its proper name.
+        """
+        key = _safe_key(video_id)
+        if not key:
+            return {}
+        with self._lock:
+            if key not in self._meta_loaded:
+                self._meta[key] = self._load_meta(key)
+                self._meta_loaded.add(key)
+            current = dict(self._meta.get(key) or {})
+            merged = dict(current)
+            merged["video_id"] = key
+            for field in self.META_FIELDS:
+                value = meta.get(field)
+                if value:
+                    merged[field] = str(value)
+            cats = dict(current.get("categories") or {})
+            for slug, label in (meta.get("categories") or {}).items():
+                if slug and label:
+                    cats[str(slug)] = str(label)
+            if cats:
+                merged["categories"] = cats
+            unchanged = {k: v for k, v in current.items() if k != "updated_at"} == {
+                k: v for k, v in merged.items() if k != "updated_at"
+            }
+            if unchanged and current:
+                return dict(current)
+            merged["updated_at"] = round(_now(), 1)
+            self._meta[key] = merged
+            self._write_meta(key, merged)
+            return dict(merged)
+
+    def meta(self, video_id: object) -> dict:
+        """What this stream is called, or {} for a recording made before names."""
+        key = _safe_key(video_id)
+        if not key:
+            return {}
+        with self._lock:
+            if key not in self._meta_loaded:
+                self._meta[key] = self._load_meta(key)
+                self._meta_loaded.add(key)
+            return dict(self._meta.get(key) or {})
+
+    def _load_meta(self, key: str) -> dict:
+        if self.disabled:
+            return {}
+        try:
+            with self._meta_path(key).open(encoding="utf-8") as fh:
+                loaded = json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return loaded if isinstance(loaded, dict) else {}
+
+    def _write_meta(self, key: str, meta: dict) -> None:
+        if self.disabled:
+            return
+        tmp = self._meta_path(key).with_suffix(".json.tmp")
+        try:
+            with tmp.open("w", encoding="utf-8") as fh:
+                json.dump(meta, fh, ensure_ascii=False)
+            tmp.replace(self._meta_path(key))
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    # -------------------------------------------------------------- digests
+
+    def summary(self, video_id: object) -> dict:
+        """What a recording amounts to, for listing it without drawing it."""
+        key = _safe_key(video_id)
+        if not key:
+            return {}
+        points = self.series(key)
+        stamp = (len(points), points[-1]["t"] if points else 0)
+        cached = self._digests.get(key)
+        if cached and cached[0] == stamp:
+            return dict(cached[1])
+        digest = summarize(points)
+        self._digests[key] = (stamp, digest)
+        return dict(digest)
+
+    def streams_detail(self) -> list[dict]:
+        """Every recording, newest first, named where we know the name.
+
+        Deliberately outside the lock: series() and meta() take it themselves,
+        and it is not reentrant.
+        """
+        out = []
+        for key in self.streams():
+            entry = {"video_id": key}
+            entry.update(self.meta(key))
+            entry.update(self.summary(key))
+            entry["video_id"] = key
+            out.append(entry)
+        return out
+
+
+def summarize(points: list[dict]) -> dict:
+    """Digest a series: how long it ran, how high it got, how often it moved."""
+    viewers = [p["v"] for p in points if p.get("v") is not None]
+    ranks = [p["r"] for p in points if p.get("r") is not None]
+    started = None
+    for point in reversed(points):
+        if point.get("s"):
+            started = point["s"]
+            break
+    switches = 0
+    previous = None
+    for point in points:
+        cats = point.get("cr")
+        if not isinstance(cats, dict):
+            continue
+        slugs = sorted(cats)
+        if previous is not None and slugs != previous:
+            switches += 1
+        previous = slugs
+    first = points[0]["t"] if points else None
+    last = points[-1]["t"] if points else None
+    return {
+        "samples": len(points),
+        "ranked_samples": len(ranks),
+        "first_at": first,
+        "last_at": last,
+        "started_at": started,
+        "duration_seconds": round(last - first, 1) if points else None,
+        "peak_viewers": max(viewers) if viewers else None,
+        "best_rank": min(ranks) if ranks else None,
+        "category_switches": switches,
+    }
 
 
 def thin(points: list[dict], limit: int) -> list[dict]:
