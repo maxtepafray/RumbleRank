@@ -1992,7 +1992,7 @@
    * first, from the store.
    */
   function filterRecordings(streams, opts) {
-    const { query = "", filter = "all" } = opts || {};
+    const { query = "", filter = "all", channel = "" } = opts || {};
     const terms = String(query || "")
       .toLowerCase()
       .split(/\s+/)
@@ -2001,10 +2001,75 @@
       const live = Boolean(entry.recording || entry.tracked);
       if (filter === "live" && !live) return false;
       if (filter === "past" && live) return false;
+      if (channel && recordingChannelKey(entry) !== channel) return false;
       if (!terms.length) return true;
       const hay = recordingHaystack(entry);
       return terms.every((term) => hay.includes(term));
     });
+  }
+
+  /** Who a recording belongs to, as something two spellings agree on. */
+  function recordingChannelKey(entry) {
+    if (!entry) return "";
+    const url = String(entry.channel_url || "").split("?")[0].replace(/\/+$/, "");
+    return (url || String(entry.channel || "")).toLowerCase();
+  }
+
+  /** The accounts present in a list, for the dropdown, with how many each has. */
+  function recordingChannels(streams) {
+    const found = new Map();
+    for (const entry of streams || []) {
+      const key = recordingChannelKey(entry);
+      if (!key) continue;
+      const existing = found.get(key);
+      if (existing) existing.count += 1;
+      else found.set(key, { key, label: entry.channel || entry.channel_url, count: 1 });
+    }
+    return [...found.values()].sort((a, b) =>
+      String(a.label).localeCompare(String(b.label), undefined, { sensitivity: "base" })
+    );
+  }
+
+  const RECORDING_SORTS = [
+    { key: "recent", label: "Newest" },
+    { key: "audience", label: "Audience" },
+    { key: "runtime", label: "Runtime" },
+    { key: "rank", label: "Best rank" },
+  ];
+
+  /** What each sort reads, and which way is "better". */
+  const SORT_KEYS = {
+    recent: (entry) => entry.first_at || entry.last_at || entry.updated_at,
+    audience: (entry) => entry.peak_viewers,
+    runtime: (entry) => entry.duration_seconds,
+    /* #1 is the best rank, so this one is the only ascending sort. */
+    rank: (entry) => entry.best_rank,
+  };
+
+  /** Order a list, leaving what it cannot measure at the bottom.
+   *
+   * A recording with no rank is not rank zero and not the worst rank either;
+   * it has no rank. Sorting it as a number would either crown it or bury it,
+   * so it goes after everything that can be compared, in the order it came.
+   */
+  function sortRecordings(streams, key) {
+    const read = SORT_KEYS[key];
+    const all = [...(streams || [])];
+    if (!read) return all;
+    const ascending = key === "rank";
+    return all
+      .map((entry, index) => ({ entry, index, value: read(entry) }))
+      .sort((a, b) => {
+        const aMissing = a.value == null;
+        const bMissing = b.value == null;
+        if (aMissing || bMissing) {
+          if (aMissing && bMissing) return a.index - b.index;
+          return aMissing ? 1 : -1;
+        }
+        if (a.value === b.value) return a.index - b.index;
+        return ascending ? a.value - b.value : b.value - a.value;
+      })
+      .map((row) => row.entry);
   }
 
   const RECORDINGS_PER_PAGE = 12;
@@ -2336,6 +2401,20 @@
                   }" data-filter="${f.key}">${f.label}</button>`
               ).join("")}
             </div>
+            <label class="recording-pick">
+              <span>Account</span>
+              <select data-rr="recordingChannel">
+                <option value="">All accounts</option>
+              </select>
+            </label>
+            <label class="recording-pick">
+              <span>Sort</span>
+              <select data-rr="recordingSort">
+                ${RECORDING_SORTS.map(
+                  (o) => `<option value="${o.key}">${o.label}</option>`
+                ).join("")}
+              </select>
+            </label>
           </div>
           <ol class="recording-list" data-rr="recordingList"></ol>
           <div class="recording-pager" data-rr="recordingPager" hidden>
@@ -2496,6 +2575,8 @@
     let recordings = null;
     let recordingQuery = "";
     let recordingFilter = "all";
+    let recordingChannel = "";
+    let recordingSort = "recent";
     let recordingPage = 1;
     let mode = "rank";
     let climateTimer = null;
@@ -3534,6 +3615,35 @@
       renderRecordings();
     }
 
+    /* The accounts on offer are whichever ones have recordings, so the list is
+     * rebuilt with the data rather than declared with the markup. A chosen
+     * account that has since aged out of retention falls back to all of them,
+     * rather than filtering to an empty list nobody can see the cause of. */
+    function syncChannelOptions(streams) {
+      const select = $("recordingChannel");
+      if (!select) return;
+      const channels = recordingChannels(streams);
+      const wanted = `${channels.map((c) => `${c.key}:${c.count}`).join("|")}`;
+      if (select.getAttribute("data-built") === wanted) return;
+      select.setAttribute("data-built", wanted);
+      if (recordingChannel && !channels.some((c) => c.key === recordingChannel)) {
+        recordingChannel = "";
+      }
+      select.innerHTML =
+        `<option value="">All accounts</option>` +
+        channels
+          .map(
+            (c) =>
+              `<option value="${escapeHtml(c.key)}">${escapeHtml(c.label)} (${fmt(
+                c.count
+              )})</option>`
+          )
+          .join("");
+      select.value = recordingChannel;
+      /* One account with everything under it is not a choice. */
+      select.closest(".recording-pick").hidden = channels.length < 2;
+    }
+
     /* Filtering and paging happen here, not on the server: retention keeps at
      * most sixty recordings, so the whole list is already in hand and a
      * keystroke should not cost a round trip. */
@@ -3544,15 +3654,20 @@
       const tools = $("recordingTools");
       const pager = $("recordingPager");
       const streams = recordings.streams || [];
-      const matched = filterRecordings(streams, {
-        query: recordingQuery,
-        filter: recordingFilter,
-      });
+      const matched = sortRecordings(
+        filterRecordings(streams, {
+          query: recordingQuery,
+          filter: recordingFilter,
+          channel: recordingChannel,
+        }),
+        recordingSort
+      );
       const page = pageOf(matched, recordingPage);
       recordingPage = page.page;
 
       /* The search box is only in the way when there is nothing to search. */
       if (tools) tools.hidden = streams.length < 2;
+      syncChannelOptions(streams);
 
       const saved = recordings.persisted ? "" : " · not being saved to disk";
       if (!streams.length) {
@@ -4226,6 +4341,22 @@
         renderRecordings();
       });
     }
+    const recordingChannelPick = $("recordingChannel");
+    if (recordingChannelPick) {
+      recordingChannelPick.addEventListener("change", () => {
+        recordingChannel = recordingChannelPick.value;
+        recordingPage = 1;
+        renderRecordings();
+      });
+    }
+    const recordingSortPick = $("recordingSort");
+    if (recordingSortPick) {
+      recordingSortPick.addEventListener("change", () => {
+        recordingSort = recordingSortPick.value;
+        recordingPage = 1;
+        renderRecordings();
+      });
+    }
     const recordingPager = $("recordingPager");
     if (recordingPager) {
       recordingPager.addEventListener("click", (event) => {
@@ -4413,6 +4544,10 @@
     primarySlugFromPoints,
     recordingLabel,
     filterRecordings,
+    sortRecordings,
+    recordingChannels,
+    recordingChannelKey,
+    RECORDING_SORTS,
     pageOf,
     recordingHaystack,
     RECORDING_FILTERS,

@@ -318,7 +318,12 @@ where it sits.
 Search narrows the list by title, channel, category or video id, and every word
 typed has to match — so `gaming rant` finds the one stream both apply to.
 **All / Recording / Ended** splits what is still running from what has
-finished. The list pages twelve at a time.
+finished, **Account** narrows to one channel — counting the same channel as one
+however Rumble spelt it that day, tracking parameters and all — and **Sort**
+orders by newest, audience, runtime or best rank. A recording that has no rank
+yet, or no audience recorded, sorts to the bottom rather than to either end: it
+is not rank zero and not the worst rank either. The list pages twelve at a
+time.
 
 All of that happens in the page, not the server: retention keeps at most sixty
 recordings, they arrive in one `/api/histories` call, and a keystroke that costs

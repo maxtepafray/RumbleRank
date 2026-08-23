@@ -18,6 +18,7 @@ const {
   primarySlugFromPoints, recordingLabel, seriesIsLive, maybeStillLive, recordingUrl,
   wentLiveAt, climateCaption, climateBarsHtml, CLIMATE_METRICS,
   filterRecordings, pageOf, recordingHaystack,
+  sortRecordings, recordingChannels, recordingChannelKey,
 } = g.RumbleRank;
 
 let fails = 0;
@@ -706,5 +707,74 @@ ok("a page size of zero falls back to the default", pageOf(pages37, 1, 0).items.
 
 ok("the haystack is lowercased", recordingHaystack({ title: "LOUD" }) === "loud");
 ok("...and empty for nothing", recordingHaystack(null) === "");
+
+// --- the account dropdown -------------------------------------------------------
+
+const OWNED = [
+  { video_id: "1", channel: "Cancel This Podcast",
+    channel_url: "https://rumble.com/c/CancelThisPodcast?e9s=src_v1_cbl" },
+  { video_id: "2", channel: "Cancel This Podcast",
+    channel_url: "https://rumble.com/c/CancelThisPodcast/" },
+  { video_id: "3", channel: "PhilGodlewski", channel_url: "https://rumble.com/c/PhilGodlewski" },
+  { video_id: "4" },
+];
+// The same channel arrives spelt three ways: with tracking parameters, with a
+// trailing slash, and bare. Compared raw it would be three accounts.
+ok("one channel however it is spelt", recordingChannels(OWNED).length === 2,
+   recordingChannels(OWNED));
+ok("...counted together", recordingChannels(OWNED)[0].count === 2, recordingChannels(OWNED));
+ok("...and named, not urled", recordingChannels(OWNED)[0].label === "Cancel This Podcast");
+ok("accounts are listed alphabetically",
+   recordingChannels(OWNED).map((c) => c.label).join(",") === "Cancel This Podcast,PhilGodlewski");
+ok("a recording with no channel is not an account", recordingChannels(OWNED).length === 2);
+ok("no recordings, no accounts", recordingChannels([]).length === 0);
+
+const cancel = recordingChannelKey(OWNED[0]);
+ok("picking an account keeps only its recordings",
+   ids(filterRecordings(OWNED, { channel: cancel })) === "1,2");
+ok("...and a channel name alone still matches",
+   filterRecordings([{ video_id: "9", channel: "Solo" }], { channel: "solo" }).length === 1);
+ok("account and search narrow together",
+   filterRecordings(
+     [{ video_id: "1", channel: "A", title: "keep" }, { video_id: "2", channel: "A", title: "drop" }],
+     { channel: "a", query: "keep" }
+   ).length === 1);
+
+// --- sorting --------------------------------------------------------------------
+
+const MIXED = [
+  { video_id: "a", first_at: 300, peak_viewers: 90, duration_seconds: 60, best_rank: 12 },
+  { video_id: "b", first_at: 100, peak_viewers: 7000, duration_seconds: 9000, best_rank: 3 },
+  { video_id: "c", first_at: 200, peak_viewers: 40, duration_seconds: 3600, best_rank: 400 },
+];
+ok("newest first", ids(sortRecordings(MIXED, "recent")) === "a,c,b");
+ok("biggest audience first", ids(sortRecordings(MIXED, "audience")) === "b,a,c");
+ok("longest run first", ids(sortRecordings(MIXED, "runtime")) === "b,c,a");
+// The one sort that reads the other way round: #1 is the best there is.
+ok("best rank is the lowest number", ids(sortRecordings(MIXED, "rank")) === "b,a,c");
+ok("an unknown sort leaves the order alone", ids(sortRecordings(MIXED, "nonsense")) === "a,b,c");
+ok("sorting does not mutate the list", ids(MIXED) === "a,b,c");
+
+// A recording with no rank is not rank zero, and not the worst rank either.
+// Sorted as a number it would either be crowned or buried; it belongs after
+// everything that can be compared at all.
+const GAPPY = [
+  { video_id: "none1" },
+  { video_id: "ranked", best_rank: 40, peak_viewers: 10, duration_seconds: 5, first_at: 5 },
+  { video_id: "none2" },
+  { video_id: "better", best_rank: 2, peak_viewers: 900, duration_seconds: 50, first_at: 9 },
+];
+for (const key of ["rank", "audience", "runtime", "recent"]) {
+  ok(`${key} puts what it cannot measure last`,
+     ids(sortRecordings(GAPPY, key)).endsWith("none1,none2"), ids(sortRecordings(GAPPY, key)));
+}
+ok("...with the measured ones still in order",
+   ids(sortRecordings(GAPPY, "rank")).startsWith("better,ranked"));
+ok("a tie keeps the order it came in",
+   ids(sortRecordings([{ video_id: "x", best_rank: 5 }, { video_id: "y", best_rank: 5 }], "rank"))
+     === "x,y");
+ok("rank zero is a rank, not a gap",
+   ids(sortRecordings([{ video_id: "z" }, { video_id: "top", best_rank: 0 }], "rank")) === "top,z");
+ok("nothing to sort does not throw", sortRecordings(null, "rank").length === 0);
 
 process.exit(fails ? 1 : 0);
