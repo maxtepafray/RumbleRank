@@ -467,10 +467,11 @@ def thin(points: list[dict], limit: int) -> list[dict]:
 
 
 class Sampler(threading.Thread):
-    """Records viewers and chat for the tracked stream every SAMPLE_SECONDS.
+    """Records viewers and chat every SAMPLE_SECONDS, for everything recorded.
 
-    `chat_stats` is a callable so the sampler does not need to know how the chat
-    watcher is wired up; `opener` and `clock` exist for tests.
+    `streams` and `chat_stats` are callables so the sampler needs to know
+    nothing about how recording or chat are wired up; `opener` and `clock`
+    exist for tests.
     """
 
     def __init__(
@@ -478,6 +479,7 @@ class Sampler(threading.Thread):
         store: HistoryStore,
         *,
         every: int = SAMPLE_SECONDS,
+        streams=None,
         chat_stats=None,
         opener=None,
         clock=_now,
@@ -485,6 +487,11 @@ class Sampler(threading.Thread):
         super().__init__(daemon=True, name="history-sampler")
         self.store = store
         self.every = every
+        #: Everything to sample, asked for each tick. Without it only the one
+        #: stream given to track() is sampled — several are recorded at once,
+        #: and a dense viewer line is worth having for all of them, not just
+        #: whichever the browser happens to be looking at.
+        self._streams = streams
         self._chat_stats = chat_stats
         self._opener = opener
         self._clock = clock
@@ -508,10 +515,20 @@ class Sampler(threading.Thread):
     def stop(self) -> None:
         self._stop.set()
 
-    def sample_once(self) -> dict | None:
-        video_id = self.tracking
-        if not video_id:
-            return None
+    def targets(self) -> list[str]:
+        """Everything to sample this tick."""
+        if self._streams is not None:
+            try:
+                found = [str(item) for item in (self._streams() or []) if item]
+            except Exception as exc:  # noqa: BLE001 - a bad provider is not fatal
+                self.last_error = str(exc) or exc.__class__.__name__
+                found = []
+            if found:
+                return found
+        one = self.tracking
+        return [one] if one else []
+
+    def sample_one(self, video_id: str) -> dict | None:
         viewers = watching_now(video_id, self._opener)
         point: dict = {"t": self._clock()}
         if viewers is not None:
@@ -519,7 +536,10 @@ class Sampler(threading.Thread):
         stats = None
         if self._chat_stats is not None:
             try:
-                stats = self._chat_stats()
+                # Hand over the count just fetched: engagement is chatters as a
+                # share of viewers, and without it the share cannot be worked
+                # out at all.
+                stats = self._chat_stats(video_id, viewers)
             except Exception as exc:  # noqa: BLE001 - chat must not break sampling
                 self.last_error = str(exc)
         if isinstance(stats, dict) and stats.get("connected"):
@@ -533,6 +553,15 @@ class Sampler(threading.Thread):
         if stored:
             self.samples += 1
         return stored
+
+    def sample_once(self) -> dict | None:
+        """Sample everything being recorded; return the first stream's point."""
+        first = None
+        for video_id in self.targets():
+            stored = self.sample_one(video_id)
+            if first is None:
+                first = stored
+        return first
 
     def run(self) -> None:
         while not self._stop.is_set():

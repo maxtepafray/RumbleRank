@@ -358,6 +358,30 @@ ok("finishing the primary promotes another", str((rec10.tracking or {}).get("vid
 ok("...and it keeps recording", len(rec10.recordings()) == 1)
 
 
+# --- a walk that stopped early must not become a rank -----------------------------
+# Ranking against a fifth of the field would read as five times better than the
+# truth, and nothing about the number would look wrong.
+
+class TruncatedCatalog(FakeCatalog):
+    def live_catalog(self, opener=None, pause=0):
+        self.calls["live"] += 1
+        from rumble_rank.catalog import Catalog
+
+        partial = Catalog(self.rank_field)
+        partial.complete = False
+        return partial
+
+
+s13 = store("truncated")
+cut = TruncatedCatalog(viewers=40)
+rec13 = Recorder(s13, walker=cut, clock=lambda: NOW)
+rec13.track(STREAM)
+point = rec13.rank_once()
+ok("a partial walk records no rank", point is not None and "r" not in point, point)
+ok("...nor a field size", "n" not in point, point)
+ok("...but keeps the viewers", point["v"] == 40, point)
+ok("...and says why", "stopped early" in (rec13.last_error or ""), rec13.last_error)
+
 # --- a stream recorded before it starts -------------------------------------------
 # The wait is worth measuring: how many people are sitting in the pre-stream, and
 # the moment it turns into a real one.

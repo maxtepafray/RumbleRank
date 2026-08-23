@@ -276,6 +276,13 @@ class Recorder(threading.Thread):
 
         if cards is None:
             cards = self.walk.live_catalog()
+        # A walk that stopped early describes a field smaller than the real one,
+        # which would record a rank better than the truth. Skip the rank; the
+        # viewers and chat in this point are still worth keeping.
+        truncated = None
+        if cards is not None and not getattr(cards, "complete", True):
+            truncated = f"catalog walk stopped early at {len(cards)} streams"
+            cards = None
         if cards:
             placed = self.walk.rank_in(cards, video_id, live["viewers"])
             if placed["rank"]:
@@ -301,16 +308,25 @@ class Recorder(threading.Thread):
 
         finished = self._clock()
         point["t"] = finished
-        if page.get("channel_url") and not stream.get("channel_url"):
+        # The page carries what a chat connection needs, and it has just been
+        # read for the categories anyway.
+        learned = {
+            key: page.get(key)
+            for key in ("channel_url", "chat_id", "chat_api")
+            if page.get(key) and not stream.get(key)
+        }
+        if learned:
             with self._lock:
                 held = self._streams.get(str(video_id))
                 if held is not None:
-                    held["channel_url"] = page["channel_url"]
+                    held.update(learned)
         stored = self.store.record(video_id, point)
         if stored:
             self.ranks += 1
             self.last_rank_at = finished
-            self.last_error = None
+            # A point was stored, but a truncated walk is still worth saying:
+            # this one has no rank in it.
+            self.last_error = truncated
             labels = {}
             for slug, label in (
                 (primary, page.get("primary_category")),

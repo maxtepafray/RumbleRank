@@ -75,9 +75,14 @@ _write_lock = threading.Lock()
 _latest: dict | None = None
 _updated_at: str | None = None
 _clients: list = []
-#: At most one chat watcher runs, following whichever stream was ranked last.
+#: A chat connection per recording, within reason: each is a live SSE stream
+#: held open, so this is capped rather than unbounded.
+MAX_CHAT_WATCHERS = 5
 _chat_lock = threading.Lock()
-_chat: ChatWatcher | None = None
+_chats: dict[str, ChatWatcher] = {}
+#: Which stream the UI is ranking — its chat is the one /api/chat answers about
+#: by default, and the last one dropped when the cap bites.
+_chat_primary: str | None = None
 #: History: one store for every stream ever tracked, one sampler thread that
 #: follows the current one. Both are created by build_server so that tests and
 #: embedders can point them somewhere else, or switch them off entirely.
@@ -109,7 +114,7 @@ def start_history(
         # Beside the recordings, not among them: it describes this machine.
         agent.load(_history.dir.parent / "agent.json" if persist else None)
     if _sampler is None:
-        kwargs = {"chat_stats": lambda: _chat_stats(_latest_viewers())}
+        kwargs = {"streams": _recording_ids, "chat_stats": _chat_stats_for_sampler}
         if every:
             kwargs["every"] = every
         _sampler = Sampler(_history, **kwargs)
@@ -177,6 +182,8 @@ def record_stream(url_or_id: str) -> dict:
     stream = {
         # Recording a stream that has not started is the point of asking early.
         "waiting": waiting,
+        "chat_id": page.get("chat_id"),
+        "chat_api": page.get("chat_api"),
         "video_id": video_id,
         "url": page.get("url") or url,
         "slug": page.get("slug"),
@@ -264,7 +271,7 @@ def _record_snapshot(payload: dict) -> None:
             "categories": labels,
         },
     )
-    chat = _chat_stats(payload.get("viewers")) or {}
+    chat = _chat_stats((payload.get("stream") or {}).get("video_id"), payload.get("viewers")) or {}
     # A watcher that has not connected yet reports zeros; recording those would
     # draw a chat outage at the start of every stream that never happened.
     if not chat.get("connected"):
@@ -292,52 +299,108 @@ def _record_snapshot(payload: dict) -> None:
 
 
 def _track_chat(payload: dict) -> None:
-    """Point the chat watcher at the stream this snapshot is about.
+    """Watch the chat of the stream this snapshot is about.
 
-    The ranker sends the chat id it read off the stream page. Re-ranking the
-    same stream keeps the watcher (and its rolling window) alive; ranking a
-    different one retires the old watcher, since only the tracked stream's chat
-    is ever measured.
+    The stream being ranked becomes the primary — the one /api/chat answers
+    about — but its watcher is one of several: everything being recorded gets
+    chat of its own, so a timeline recorded headlessly is not missing half its
+    metrics.
     """
     stream = payload.get("stream") or {}
-    chat_id = stream.get("chat_id") or stream.get("video_id")
-    api_base = stream.get("chat_api") or None
-    global _chat
+    video_id = stream.get("video_id")
+    chat_id = stream.get("chat_id") or video_id
+    global _chat_primary
+    if chat_id is None:
+        return
+    key = str(video_id or chat_id)
     with _chat_lock:
-        if chat_id is None:
-            if _chat is not None:
-                _chat.stop()
-                _chat = None
-            return
-        chat_id = str(chat_id)
-        if _chat is not None and _chat.chat_id == chat_id:
-            return
-        if _chat is not None:
-            _chat.stop()
-        _chat = ChatWatcher(chat_id, api_base)
-        _chat.start()
+        _chat_primary = key
+    _watch_chat(key, chat_id, stream.get("chat_api"))
 
 
-def _chat_stats(viewers: object = None) -> dict | None:
-    """Chat activity, or None when nothing is being watched.
+def _watch_chat(key: str, chat_id: object, api_base: object = None) -> ChatWatcher | None:
+    """Ensure a chat connection for this stream, retiring the oldest if full."""
+    with _chat_lock:
+        found = _chats.get(key)
+        if found is not None and found.chat_id == str(chat_id):
+            return found
+        if found is not None:
+            found.stop()
+        if len(_chats) >= MAX_CHAT_WATCHERS:
+            # Drop something that is not the stream being looked at.
+            for other in list(_chats):
+                if other != _chat_primary and other != key:
+                    _chats.pop(other).stop()
+                    break
+            else:
+                return None
+        watcher = ChatWatcher(str(chat_id), api_base)
+        _chats[key] = watcher
+        watcher.start()
+        return watcher
 
-    Takes `viewers` rather than reading the snapshot itself: callers already
-    hold _lock, which is not reentrant.
+
+def _sync_chat_watchers() -> None:
+    """Keep the pool matched to what is being recorded."""
+    if _recorder is None:
+        return
+    recording = _recorder.recordings()
+    wanted = {}
+    for item in recording:
+        key = str(item.get("video_id"))
+        chat_id = item.get("chat_id") or item.get("video_id")
+        if chat_id and not item.get("waiting"):
+            wanted[key] = (chat_id, item.get("chat_api"))
+    with _chat_lock:
+        stale = [key for key in _chats if key not in wanted and key != _chat_primary]
+    for key in stale:
+        with _chat_lock:
+            watcher = _chats.pop(key, None)
+        if watcher is not None:
+            watcher.stop()
+    for key, (chat_id, api_base) in wanted.items():
+        _watch_chat(key, chat_id, api_base)
+
+
+def _recording_ids() -> list[str]:
+    """What the sampler should be sampling: everything being recorded."""
+    _sync_chat_watchers()
+    if _recorder is not None:
+        found = [str(item.get("video_id")) for item in _recorder.recordings() if item.get("video_id")]
+        if found:
+            return found
+    tracked = _tracked_id()
+    return [tracked] if tracked else []
+
+
+def _chat_stats(video_id: object = None, viewers: object = None) -> dict | None:
+    """Chat activity for one stream, or None when nothing is watching it.
+
+    Defaults to the stream being ranked. Takes `viewers` rather than reading the
+    snapshot itself: callers already hold _lock, which is not reentrant.
     """
     with _chat_lock:
-        watcher = _chat
+        key = str(video_id) if video_id is not None else _chat_primary
+        watcher = _chats.get(key) if key else None
     if watcher is None:
         return None
     return watcher.stats(viewers)
 
 
+def _chat_stats_for_sampler(video_id: object, viewers: object = None) -> dict | None:
+    """What the sampler asks, per stream it is sampling."""
+    return _chat_stats(video_id, viewers)
+
+
 def stop_chat() -> None:
-    """Retire the chat watcher, if one is running."""
-    global _chat
+    """Retire every chat watcher."""
+    global _chat_primary
     with _chat_lock:
-        if _chat is not None:
-            _chat.stop()
-            _chat = None
+        watchers = list(_chats.values())
+        _chats.clear()
+        _chat_primary = None
+    for watcher in watchers:
+        watcher.stop()
 
 
 def _write_sse(handler: BaseHTTPRequestHandler, blob: bytes) -> None:
@@ -393,7 +456,7 @@ def _summary(payload: dict) -> dict:
         )
     return {
         "updated_at": _updated_at,
-        "chat": _chat_stats(payload.get("viewers")),
+        "chat": _chat_stats((payload.get("stream") or {}).get("video_id"), payload.get("viewers")),
         "stream": payload.get("stream"),
         "watching": payload.get("watching"),
         "viewers": payload.get("viewers"),
@@ -658,9 +721,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(404, {"error": "no snapshot yet"})
                 return self._json(200, _summary(_latest))
         if path == "/api/chat":
+            asked = (parse_qs(parsed.query).get("video_id") or [""])[0].strip()
             with _lock:
                 viewers = (_latest or {}).get("viewers")
-            stats = _chat_stats(viewers)
+            stats = _chat_stats(asked or None, viewers)
             if stats is None:
                 return self._json(404, {"error": "no stream tracked yet"})
             return self._json(200, stats)

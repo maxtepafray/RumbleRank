@@ -151,7 +151,7 @@ ok("a failed fetch -> None, not a crash", H.watching_now(1, boom) is None)
 
 s = store("sampler")
 chat = {"connected": True, "active_chatters": 12, "engagement_percent": 1.5, "messages_per_minute": 9.0}
-sampler = H.Sampler(s, every=1, chat_stats=lambda: chat, opener=lambda url: {"data": {"num_watching_now": 300}})
+sampler = H.Sampler(s, every=1, chat_stats=lambda video_id, viewers=None: chat, opener=lambda url: {"data": {"num_watching_now": 300}})
 ok("idle sampler records nothing", sampler.sample_once() is None)
 sampler.track(55)
 point = sampler.sample_once()
@@ -162,7 +162,7 @@ sampler.track(None)
 ok("untracking stops it recording", sampler.sample_once() is None)
 
 
-def angry_chat():
+def angry_chat(video_id, viewers=None):
     raise RuntimeError("chat exploded")
 
 
@@ -173,17 +173,46 @@ ok("a broken chat read still leaves a viewer point", point and point["v"] == 300
 
 # A watcher still connecting reports zeros; they must not reach the timeline.
 sampler.track(59)
-sampler._chat_stats = lambda: {"connected": False, "active_chatters": 0, "engagement_percent": 0.0}
+sampler._chat_stats = lambda video_id, viewers=None: {"connected": False, "active_chatters": 0, "engagement_percent": 0.0}
 point = sampler.sample_once()
 ok("an unconnected chat watcher contributes nothing", point and "c" not in point, point)
 
 sampler.track(57)
-sampler._chat_stats = lambda: chat
+sampler._chat_stats = lambda video_id, viewers=None: chat
 sampler._opener = boom
 point = sampler.sample_once()
 ok("chat alone is still worth a point", point and "v" not in point and point["c"] == 12, point)
 
-live = H.Sampler(s, every=0.05, chat_stats=lambda: chat, opener=lambda url: {"data": {"num_watching_now": 5}})
+asked = []
+withViewers = H.Sampler(
+    s,
+    every=1,
+    chat_stats=lambda video_id, viewers=None: (asked.append(viewers) or chat),
+    opener=lambda url: {"data": {"num_watching_now": 250}},
+)
+withViewers.track(77)
+withViewers.sample_once()
+ok("chat is asked with the viewer count just fetched", asked == [250], asked)
+
+many = H.Sampler(
+    s,
+    every=1,
+    streams=lambda: [81, 82, 83],
+    chat_stats=lambda video_id, viewers=None: chat,
+    opener=lambda url: {"data": {"num_watching_now": 9}},
+)
+many.sample_once()
+ok("every recorded stream is sampled, not just one",
+   all(len(s.series(i)) == 1 for i in (81, 82, 83)),
+   [len(s.series(i)) for i in (81, 82, 83)])
+ok("...and a stream list beats a single tracked id", many.targets() == ["81", "82", "83"], many.targets())
+many.track(99)
+ok("...even when one is tracked", many.targets() == ["81", "82", "83"], many.targets())
+empty = H.Sampler(s, streams=lambda: [], chat_stats=lambda video_id, viewers=None: chat)
+empty.track(55)
+ok("an empty list falls back to the tracked stream", empty.targets() == ["55"], empty.targets())
+
+live = H.Sampler(s, every=0.05, chat_stats=lambda video_id, viewers=None: chat, opener=lambda url: {"data": {"num_watching_now": 5}})
 live.track(58)
 live.start()
 deadline = time.time() + 5

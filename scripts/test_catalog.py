@@ -122,6 +122,33 @@ repeated = {"https://rumble.com/browse/live": (200, card(1, "v1-a", "10") + '<li
 ok("the same card twice is counted once",
    len(C.walk("/browse/live", C.parse_live_cards, lambda u: repeated.get(u, (404, "")), pause=0)) == 1)
 
+# A page that fails once is tried again: a listing that ends wherever the
+# network hiccupped ranks a stream against a fraction of the field.
+flaky = {"calls": 0}
+
+
+def flaky_fetch(url):
+    if url.endswith("page=2"):
+        flaky["calls"] += 1
+        if flaky["calls"] == 1:
+            return 500, ""
+    return PAGES.get(url, (404, ""))
+
+
+retried = C.walk("/browse/live", C.parse_live_cards, flaky_fetch, pause=0)
+ok("a page that fails once is retried", [c["video_id"] for c in retried] == [1, 2], retried)
+ok("...and the walk counts as complete", retried.complete is True)
+
+hard_fail = {"https://rumble.com/browse/live": PAGES["https://rumble.com/browse/live"]}
+truncated = C.walk("/browse/live", C.parse_live_cards,
+                   lambda u: hard_fail.get(u, (500, "")), pause=0)
+ok("a page that keeps failing ends the walk", len(truncated) == 1, truncated)
+ok("...and the walk knows it is partial", truncated.complete is False)
+ok("running out of pages is not partial",
+   C.walk("/browse/live", C.parse_live_cards,
+          lambda u: hard_fail.get(u, (404, "")), pause=0).complete is True)
+ok("a catalog is still just a list", isinstance(truncated, list) and truncated[0]["video_id"] == 1)
+
 # --- watching-now ---------------------------------------------------------------
 
 live = C.watching_now(1, lambda url: {"data": {"video_id": 1, "num_watching_now": 42, "livestream_status": 2, "ls_streamed_on_ts": 99}})

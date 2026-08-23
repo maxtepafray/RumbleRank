@@ -326,19 +326,44 @@ def watching_now(video_id: object, opener=None) -> dict | None:
     }
 
 
-def walk(path: str, parser, opener=None, pause: float = PAGE_PAUSE) -> list[dict]:
-    """Page through a listing until it stops offering a next one."""
+class Catalog(list):
+    """A walked listing, which knows whether it is all of one.
+
+    A list everywhere it is used, so nothing has to care — except the one
+    caller that must: a rank measured against a walk that stopped early is
+    wrong, and quietly flattering.
+    """
+
+    complete = True
+    pages = 0
+
+
+def walk(path: str, parser, opener=None, pause: float = PAGE_PAUSE) -> Catalog:
+    """Page through a listing until it stops offering a next one.
+
+    A page that fails is tried again before giving up, because the alternative
+    is a listing that ends wherever the network hiccupped — and a stream ranked
+    against a fifth of the field looks like it is doing five times better than
+    it is.
+    """
     seen = set()
-    cards = []
+    cards = Catalog()
     for page in range(1, MAX_PAGES + 1):
         joiner = "&" if "?" in path else "?"
         url = f"{BASE}{path}" if page == 1 else f"{BASE}{path}{joiner}page={page}"
         status, html = fetch_text(url, opener)
         if status != 200 or not html:
+            if pause:
+                time.sleep(pause)
+            status, html = fetch_text(url, opener)
+        if status != 200 or not html:
+            # A 404 is the end of the listing; anything else is a walk cut short.
+            cards.complete = status == 404
             break
         found = parser(html)
         if not found:
             break
+        cards.pages = page
         for card in found:
             if card["video_id"] in seen:
                 continue
@@ -351,11 +376,11 @@ def walk(path: str, parser, opener=None, pause: float = PAGE_PAUSE) -> list[dict
     return cards
 
 
-def live_catalog(opener=None, pause: float = PAGE_PAUSE) -> list[dict]:
+def live_catalog(opener=None, pause: float = PAGE_PAUSE) -> Catalog:
     return walk("/browse/live", parse_live_cards, opener, pause)
 
 
-def category_catalog(slug: str, opener=None, pause: float = PAGE_PAUSE) -> list[dict]:
+def category_catalog(slug: str, opener=None, pause: float = PAGE_PAUSE) -> Catalog:
     return walk(f"/category/{slug}", parse_category_cards, opener, pause)
 
 

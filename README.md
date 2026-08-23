@@ -391,6 +391,11 @@ curl -s http://127.0.0.1:8765/api/recording
   given half an hour before being given up on — silence is not the same as over.
 - **It resumes on startup.** A reboot or an update picks the newest recording
   back up if that stream is still live, so a 24/7 channel keeps one timeline.
+- **A rank is only recorded against a complete walk.** A page that fails is
+  retried, and if the walk still ends early the point keeps its viewers and
+  chat but carries no rank — a stream measured against a fifth of the field
+  reads as five times better than it is, and nothing about the number would
+  look wrong.
 - **Three jobs, three clocks.** Asking a watched channel what it has on is one
   small request, so it happens often (`--channel-every`, two minutes). A rank
   costs a catalog walk, so it is slower (`--rank-every`, five minutes). A reading
@@ -457,8 +462,10 @@ the moment the wait ends. The timeline marks that moment, and the caption says
 how long the pre-stream ran and how many were there at its peak. `POST
 /api/record` and `--record` will take a stream that has not started, too.
 
-Several streams record at once; the 30-second viewer sampling and the chat
-watcher stay with the one you are ranking, since they can only follow one.
+Several streams record at once, and each gets the full set: viewers every 30
+seconds, its own chat connection, engagement, message rate, and a rank each
+cycle. Chat connections are capped (five), since each is a live stream held
+open; the one you are ranking is never the one dropped.
 
 ### Which browser it says it is
 
