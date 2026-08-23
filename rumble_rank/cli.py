@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import errno
 import os
+import socket
 import signal
 import sys
 import threading
 import webbrowser
 
-from rumble_rank import APP_NAME, __version__
+from rumble_rank import APP_NAME, __version__, daemon
 from rumble_rank.history import default_dir
 from rumble_rank.recorder import CHANNEL_EVERY, CLIMATE_EVERY, RANK_EVERY
 from rumble_rank.server import (
@@ -106,6 +108,29 @@ def _parser() -> argparse.ArgumentParser:
         help="only log errors, not every request",
     )
     p.add_argument(
+        "--daemon",
+        action="store_true",
+        help="detach and keep running in the background",
+    )
+    p.add_argument(
+        "--no-tray",
+        dest="tray",
+        action="store_false",
+        help="do not put an icon in the system tray",
+    )
+    p.add_argument(
+        "command",
+        nargs="?",
+        choices=("start", "stop", "restart", "status", "autostart"),
+        help="start (the default), stop or ask after a background instance; "
+             "autostart writes or removes the login entry (with --off)",
+    )
+    p.add_argument(
+        "--off",
+        action="store_true",
+        help="with autostart: remove the login entry instead of writing it",
+    )
+    p.add_argument(
         "--version",
         action="version",
         version=f"{APP_NAME} {__version__}",
@@ -135,8 +160,85 @@ def _open_browser(url: str) -> None:
     threading.Timer(0.4, go).start()
 
 
+def _port_in_use(host: str, port: int) -> str | None:
+    """A message if the port is taken, None if it is free right now."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind((host, port))
+    except OSError as failure:
+        if failure.errno == errno.EADDRINUSE:
+            return (f"Port {port} is already in use — {APP_NAME} may be running "
+                    f"already at http://{host}:{port}/")
+        return f"Cannot bind {host}:{port} — {failure}"
+    finally:
+        probe.close()
+    return None
+
+
+def _control(args) -> int | None:
+    """The commands that talk to an instance instead of being one.
+
+    None means "carry on and be the server"; anything else is an exit code.
+    """
+    command = args.command or "start"
+    if command == "status":
+        state = daemon.status()
+        if state["running"]:
+            print(f"{APP_NAME} is running — pid {state['pid']}")
+            print(f"  log  {state['log']}")
+        else:
+            print(f"{APP_NAME} is not running")
+        print(f"  login  {'on' if daemon.autostart_is_on() else 'off'}"
+              f" ({daemon.autostart_file()})")
+        return 0 if state["running"] else 1
+    if command == "autostart":
+        if args.off:
+            removed = daemon.autostart_off()
+            print("Removed from login." if removed else "Was not set to start at login.")
+            return 0
+        written = daemon.autostart_on(args.port)
+        print(f"Will start at login: {written}")
+        print(f"  {daemon.autostart_command(args.port)}")
+        return 0
+    if command in ("stop", "restart"):
+        stopped, why = daemon.stop()
+        print(f"{APP_NAME}: {why}")
+        if command == "stop":
+            return 0 if stopped else 1
+        # restart falls through and becomes the new instance
+        args.daemon = True
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+
+    handled = _control(args)
+    if handled is not None:
+        return handled
+
+    if args.daemon:
+        running = daemon.read_pid()
+        if running:
+            print(f"{APP_NAME} is already running — pid {running}", file=sys.stderr)
+            return 1
+        # Find out about the port here, where there is still a terminal to say
+        # it to, and then let it go: the fork has to happen before the recorder
+        # has threads, because a forked child keeps only the thread that forked
+        # and would come up with no recorder at all.
+        taken = _port_in_use(args.host, args.port)
+        if taken:
+            print(taken, file=sys.stderr)
+            return 1
+        shown = "localhost" if args.host in {"127.0.0.1", "0.0.0.0", "::1"} else args.host
+        print(f"{APP_NAME} {__version__} starting in the background")
+        print(f"  app  http://{shown}:{args.port}/")
+        print(f"  log  {daemon.log_file()}")
+        print("  stop  rumble-rank stop")
+        daemon.daemonise()
+        daemon.write_pid()
+        atexit.register(daemon.clear_pid)
 
     try:
         httpd = build_server(
@@ -170,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  api  {url}api/summary  {url}api/latest  {url}api/stream")
     if args.history:
         print(f"  data  {args.history_dir or default_dir()}")
-    print("  stop  Ctrl+C")
+    print("  stop  rumble-rank stop" if args.daemon else "  stop  Ctrl+C")
 
     for channel in args.watch or []:
         from rumble_rank.server import _channels
@@ -193,9 +295,23 @@ def main(argv: list[str] | None = None) -> int:
 
     stop = threading.Event()
 
-    def shutdown(_signum: int, _frame: object) -> None:
+    def shutdown(_signum: int = 0, _frame: object = None) -> None:
         stop.set()
         threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    icon = None
+    if args.tray and not _headless():
+        from rumble_rank.tray import Tray
+        from rumble_rank.server import tray_status
+
+        icon = Tray(url, status=tray_status, on_quit=shutdown)
+        if icon.start():
+            print("  tray  in the system tray")
+        else:
+            # A missing tray is a fact about the desktop, not a failure to
+            # start: say so once and carry on serving.
+            print(f"  tray  no icon — {icon.failed}")
+            icon = None
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -208,8 +324,12 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        if icon:
+            icon.stop()
         stop_history()
         httpd.server_close()
+        if args.daemon:
+            daemon.clear_pid()
 
     print("\nStopped.")
     return 0

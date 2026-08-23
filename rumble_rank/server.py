@@ -1035,6 +1035,16 @@ class Handler(BaseHTTPRequestHandler):
                     _clients.remove(self)
 
 
+def tray_status() -> dict:
+    """What the tray icon needs to know, without it reaching into the recorder."""
+    if not _recorder:
+        return {"recordings": [], "tracking": None}
+    return {
+        "recordings": _recorder.recordings(),
+        "tracking": _recorder.tracking,
+    }
+
+
 def build_server(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,

@@ -112,6 +112,12 @@ rumble-rank [--host HOST] [--port PORT] [--no-browser] [--quiet] [--version]
 | `--port` | `8765` | Port to bind. Also `RUMBLE_RANK_PORT`. |
 | `--no-browser` | — | Don't open a tab. Implied when there is no display. |
 | `--quiet` | — | Log errors only, not every request. |
+| `--daemon` | — | Detach and keep running in the background. |
+| `--no-tray` | — | Don't put an icon in the system tray. |
+
+```
+rumble-rank [start|stop|restart|status|autostart [--off]]
+```
 
 > **Bind to localhost.** `--host 0.0.0.0` exposes the UI to your network. The
 > `/proxy` and `/api/ingest` endpoints stay localhost-only regardless, but the
@@ -500,7 +506,33 @@ should not have the server introducing itself to Rumble as curl.
 
 ### Run it as a background service
 
-A user unit is included for Linux:
+```bash
+rumble-rank --daemon        # detach and keep recording
+rumble-rank status          # running? which pid? starting at login?
+rumble-rank stop            # ask it to stop, and wait until it has
+rumble-rank autostart       # start at login (--off to undo)
+```
+
+`--daemon` double-forks, so the server outlives the terminal that started it
+and can never pick up a controlling terminal again. It leaves a pid file in
+`$XDG_RUNTIME_DIR` and logs to `~/.local/state/rumble-rank/rumble-rank.log`.
+
+Two details worth knowing, because both were bugs first:
+
+- The port is checked, and the fork happens, **before** the recorder exists. A
+  forked child keeps only the thread that called fork, so daemonising after the
+  recorder had started would leave a background server with no recorder in it —
+  running, serving, silently recording nothing.
+- `stop` never signals a pid it cannot prove is ours. A pid file outlives the
+  process that wrote it, and that number is eventually reused; every pid is
+  checked against what the kernel says it is running before anything is sent to
+  it. A pid file naming `init` stops nothing.
+
+Nothing is installed at login unless you ask: `autostart` writes an XDG desktop
+entry naming the interpreter by full path, because a login session's `PATH` is
+not the shell's and a virtualenv is on neither.
+
+A systemd user unit is also included, if you would rather have one:
 
 ```bash
 mkdir -p ~/.config/systemd/user
@@ -509,6 +541,31 @@ cp packaging/systemd/rumble-rank.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now rumble-rank
 ```
+
+### The tray icon
+
+Running with a desktop around it, the app puts an icon in the system tray: left
+click opens it, hover says what is recording, and right click gets a menu with
+that same line, both tabs, and Quit.
+
+There is no dependency behind this. A tray icon on a modern Linux desktop is
+not a window — it is a D-Bus service the panel talks to, and on KDE under
+Wayland the older XEmbed tray does not exist at all. Every normal way of
+speaking D-Bus from Python is a package this project does not have, so
+`rumble_rank/dbus.py` is the wire protocol itself over the session bus socket:
+authentication, marshalling with its alignment rules, method dispatch, signals.
+`rumble_rank/tray.py` puts `org.kde.StatusNotifierItem` and
+`com.canonical.dbusmenu` on top of it.
+
+The icon is drawn in code rather than shipped as a file, because the protocol
+hands pixels over anyway — three ascending bars, with a red dot while something
+is recording. The panel is never asked to poll: when the recording state
+changes the item emits `NewToolTip` and `NewIcon`, the menu emits
+`LayoutUpdated`, and the panel comes back for the new values.
+
+A desktop with no tray on it is a fact, not a failure. If there is no session
+bus, or nothing owning `org.kde.StatusNotifierWatcher`, the server says so once
+and carries on serving with no icon.
 
 ---
 
@@ -619,6 +676,9 @@ positives that unsigned single-file PyInstaller builds attract.
 rumble_rank/
   cli.py            argument parsing, browser launch, signal handling
   server.py         HTTP server, Rumble proxy, JSON API
+  daemon.py         detaching, pid files, the login entry
+  dbus.py           the D-Bus wire protocol, by hand
+  tray.py           the tray icon and its menu, on top of dbus.py
   web/              UI + extension — one copy of every asset
     index.html  app.js  app.css
     manifest.json  background.js     load this folder as the extension

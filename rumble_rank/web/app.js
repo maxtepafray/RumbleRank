@@ -4469,6 +4469,9 @@
     } else if (params.get("history")) {
       /* A link straight to a recording, so a refresh keeps you where you were. */
       ui.loadRecordings().then(() => ui.openRecording(params.get("history")));
+    } else if (params.get("tab")) {
+      /* The tray menu opens tabs directly, so it links to one by name. */
+      ui.setMode(params.get("tab"));
     } else if (params.get("resume") !== "0") {
       /* ?resume=0 for anyone who wants a blank page back. */
       ui.resumeLast();
