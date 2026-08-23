@@ -94,6 +94,9 @@ def watching_now(video_id: int | str, opener=None) -> int | None:
 
 
 class HistoryStore:
+    #: Which keys a point may carry. Subclasses record other kinds of series.
+    POINT_FIELDS = ("v", "r", "n", "e", "c", "m", "l", "s", "cp")
+
     """Per-stream timelines, in memory and mirrored to JSONL on disk.
 
     Every disk operation degrades to memory-only rather than raising: a
@@ -203,7 +206,7 @@ class HistoryStore:
         if not key:
             return None
         entry = {"t": round(point.get("t") or _now(), 1)}
-        for name in ("v", "r", "n", "e", "c", "m", "l", "s", "cp"):
+        for name in self.POINT_FIELDS:
             value = point.get(name)
             if value is not None:
                 entry[name] = value
@@ -285,7 +288,7 @@ class HistoryStore:
     # ------------------------------------------------------------- identity
 
     #: What a recording is allowed to remember about itself.
-    META_FIELDS = ("title", "channel", "url", "slug", "ended_because")
+    META_FIELDS = ("title", "channel", "channel_url", "url", "slug", "ended_because")
     #: Same, but kept as numbers rather than text.
     META_NUMBERS = ("ended_at",)
 

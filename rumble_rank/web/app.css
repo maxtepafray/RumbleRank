@@ -36,7 +36,8 @@ body > * { position: relative; z-index: 1; }
 
 .rr { color: var(--ink); }
 
-.top, .search, .result, footer, .install, .status, .mode-tabs, .recordings, .history {
+.top, .search, .result, footer, .install, .status, .mode-tabs, .recordings, .history,
+.climate, .channels {
   width: min(1080px, calc(100% - 32px));
   margin-left: auto;
   margin-right: auto;
@@ -998,3 +999,31 @@ footer code { color: var(--ink); }
   color: var(--ink);
   text-decoration: none;
 }
+
+/* The climate and the watch list are page-level panels like the rest. */
+.climate, .channels { margin-top: 4px; }
+
+.channel-add {
+  display: flex;
+  gap: 8px;
+  margin: 12px 0 0;
+}
+
+.channel-add input {
+  flex: 1;
+  min-width: 0;
+}
+
+.channel-add button {
+  background: var(--accent);
+  color: #10130d;
+  border: 0;
+  border-radius: 12px;
+  padding: 0 18px;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.recording-list li .recording { cursor: default; }
+.recording-list li .recording:hover { background: none; }

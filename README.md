@@ -34,6 +34,9 @@ page is *allowed* to do without a server behind it.
 | Local JSON API + SSE for OBS | with Full running | ✅ |
 | **Chat activity** — active chatters, engagement | — | ✅ |
 | **Stream timeline** — viewers and rank over time, past recordings, export | — | ✅ |
+| **Headless recording** — keeps going with the browser shut | — | ✅ |
+| **Streaming climate** — how much of Rumble is live, over time | — | ✅ |
+| **Watched channels** — record a channel's streams automatically | — | ✅ |
 | To install | load unpacked / drag a bookmarklet | download a build |
 
 Chat is the one hard split: Rumble's chat feed answers 403 to any browser
@@ -158,6 +161,9 @@ The app serves a read-only API on the same port — useful for OBS overlays, bot
 | `GET` | `/api/history` | Viewers, rank and chat over time for one stream. |
 | `GET` | `/api/histories` | Every stream with a stored timeline, each summarised. |
 | `GET` | `/api/recording` | What is being recorded with no browser open. |
+| `GET` | `/api/climate` | How much of Rumble is live, over time. |
+| `GET` | `/api/channels` | Channels being watched. |
+| `POST` | `/api/channels` | Watch or unwatch a channel. Localhost only. |
 | `POST` | `/api/record` | Start recording a stream by URL. Localhost only. |
 | `GET` | `/api/history/export` | One timeline as CSV, JSON or JSONL. |
 | `GET` | `/api/stream` | SSE: one `event: rank` JSON object per ingest. |
@@ -380,6 +386,42 @@ The parsing this needs now exists twice: in `web/app.js` for the page and in
 `rumble_rank/catalog.py` for the server. That is the price of recording with
 nothing open, and `scripts/test_catalog.py` runs both over the same saved pages
 so they cannot quietly disagree.
+
+### Streaming climate
+
+Every recording cycle walks the whole live catalog to place one stream in it.
+That walk describes the entire field, so each one also writes down what Rumble
+looked like at that moment — and the **Streaming climate** tab charts it:
+
+```bash
+curl -s "http://127.0.0.1:8765/api/climate?minutes=1440"
+```
+
+How many streams are live, how many people are watching, how many streams have
+any audience at all, and the shape of the field — median, 90th percentile,
+biggest, mean, and the spread across audience sizes. It is a lopsided picture and
+worth seeing plainly: in a typical reading, ~800 streams are live, ~40% of them
+have nobody watching, the median stream has one viewer, and the biggest has
+thousands.
+
+The climate costs nothing extra: it is arithmetic over a walk that was happening
+anyway, kept in its own series beside the recordings.
+
+### Watched channels
+
+The **Watched channels** tab keeps a list of channels; when one goes live its
+stream starts recording itself, with no browser and nothing to press.
+
+```bash
+python3 -m rumble_rank --watch https://rumble.com/c/SomeChannel
+curl -s http://127.0.0.1:8765/api/channels
+```
+
+This costs nothing per channel either. Every card in the catalog walk says which
+channel it belongs to, so a watched channel is spotted in the walk already being
+made — no polling of channel pages, no request per channel, however many you
+watch. Several streams can record at once; the 30-second viewer sampling and the
+chat watcher stay with the one you are ranking, since they can only follow one.
 
 ### Which browser it says it is
 

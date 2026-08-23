@@ -13,6 +13,9 @@ snapshots for GET /api/latest and GET /api/stream.
   GET  /api/chat        live chat activity for the tracked stream
   GET  /api/history     viewers, rank and chat over time for one stream
   GET  /api/histories   every stream with a stored timeline
+  GET  /api/climate     how much is live on Rumble, over time
+  GET  /api/channels    channels being watched
+  POST /api/channels    watch or unwatch a channel
   GET  /api/recording   what is being recorded headlessly
   POST /api/record      start recording a stream by URL
   GET  /api/history/export  one timeline as csv, json or jsonl
@@ -42,6 +45,10 @@ from rumble_rank import APP_NAME, __version__, agent
 from rumble_rank._version import version_info
 from rumble_rank.chat import ChatWatcher
 from rumble_rank import catalog
+from rumble_rank.channels import Channels
+from rumble_rank.channels import key as channel_key
+from rumble_rank.climate import ClimateStore
+from rumble_rank.climate import default_dir as climate_dir
 from rumble_rank.history import HistoryStore, Sampler
 from rumble_rank.recorder import RANK_EVERY, Recorder
 
@@ -77,6 +84,8 @@ _chat: ChatWatcher | None = None
 _history: HistoryStore | None = None
 _sampler: Sampler | None = None
 _recorder: Recorder | None = None
+_climate: ClimateStore | None = None
+_channels: Channels | None = None
 
 
 def history_store() -> HistoryStore | None:
@@ -92,7 +101,7 @@ def start_history(
     rank_every: int = RANK_EVERY,
 ) -> HistoryStore:
     """Create the store and start the sampler. Idempotent."""
-    global _history, _sampler, _recorder
+    global _history, _sampler, _recorder, _climate, _channels
     if _history is None:
         _history = HistoryStore(directory, persist=persist)
         # Beside the recordings, not among them: it describes this machine.
@@ -103,8 +112,18 @@ def start_history(
             kwargs["every"] = every
         _sampler = Sampler(_history, **kwargs)
         _sampler.start()
+    if _climate is None:
+        _climate = ClimateStore(climate_dir(_history.dir), persist=persist)
+    if _channels is None:
+        _channels = Channels(_history.dir.parent / "channels.json" if persist else None)
     if headless and _recorder is None:
-        _recorder = Recorder(_history, every=rank_every, sampler=_sampler)
+        _recorder = Recorder(
+            _history,
+            every=rank_every,
+            sampler=_sampler,
+            climate_store=_climate,
+            channels=_channels,
+        )
         _recorder.start()
     return _history
 
@@ -629,6 +648,50 @@ class Handler(BaseHTTPRequestHandler):
             return self._history(parsed)
         if path == "/api/histories":
             return self._histories(parsed)
+        if path == "/api/climate":
+            if _climate is None:
+                return self._json(404, {"error": "recording is off"})
+            query = parse_qs(parsed.query)
+            window = _number(query, "minutes", 0)
+            since = _number(query, "since", 0) or (time.time() - window * 60 if window else 0)
+            points = _climate.series_climate(
+                since=since or None, limit=int(_number(query, "points", 600)) or None
+            )
+            return self._json(
+                200,
+                {
+                    "points": points,
+                    "count": len(points),
+                    "buckets": [
+                        {"min": low, "max": high} for low, high in catalog.CLIMATE_BUCKETS
+                    ],
+                    "sample_seconds": _recorder.every if _recorder else None,
+                    "first_at": points[0]["t"] if points else None,
+                    "last_at": points[-1]["t"] if points else None,
+                    "persisted": bool(_climate and not _climate.disabled),
+                },
+            )
+        if path == "/api/channels":
+            if _channels is None:
+                return self._json(404, {"error": "recording is off"})
+            watching = _channels.all()
+            live = _recorder.recordings() if _recorder else []
+            by_channel = {}
+            for item in live:
+                for known in (item.get("from_channel"), item.get("channel_url")):
+                    if known:
+                        by_channel[channel_key(known) or ""] = item.get("video_id")
+            being_recorded = {str(item.get("video_id")) for item in live}
+            for item in watching:
+                # Either this channel's stream was picked up from the watch
+                # list, or it is being recorded for some other reason — resumed
+                # on startup, say — and is still this channel's stream.
+                item["recording_now"] = by_channel.get(channel_key(item.get("url")) or "") or (
+                    item.get("last_video_id")
+                    if str(item.get("last_video_id")) in being_recorded
+                    else None
+                )
+            return self._json(200, {"channels": watching, "count": len(watching)})
         if path == "/api/recording":
             if _recorder is None:
                 return self._json(404, {"error": "recording is off"})
@@ -760,6 +823,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/record":
             return self._record()
+        if path == "/api/channels":
+            return self._channels()
         if path != "/api/ingest":
             return self._json(404, {"error": "not found"})
         if not self._local():
@@ -816,6 +881,32 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "expected an object"})
         result = record_stream(body.get("url") or body.get("video_id") or "")
         return self._json(200 if result.get("ok") else 400, result)
+
+    def _channels(self) -> None:
+        """Add or remove a watched channel. Localhost only, like ingest."""
+        if not self._local():
+            return self._json(403, {"error": "watching is localhost only"})
+        if _channels is None:
+            return self._json(404, {"error": "recording is off"})
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > 8_000:
+            return self._json(400, {"error": 'expected {"url": "https://rumble.com/c/…"}'})
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return self._json(400, {"error": "invalid json"})
+        if not isinstance(body, dict):
+            return self._json(400, {"error": "expected an object"})
+        url = body.get("url")
+        if body.get("remove"):
+            removed = _channels.remove(url)
+            return self._json(200 if removed else 404, {"ok": removed, "channels": _channels.all()})
+        added = _channels.add(url, body.get("name"))
+        if not added:
+            return self._json(
+                400, {"error": "give a channel URL like https://rumble.com/c/Name"}
+            )
+        return self._json(200, {"ok": True, "channel": added, "channels": _channels.all()})
 
     def _sse(self) -> None:
         self.send_response(200)

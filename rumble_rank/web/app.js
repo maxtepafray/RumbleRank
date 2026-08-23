@@ -1137,6 +1137,84 @@
   ];
   /* Deliberately far from the fixed metric colours above: a category rank next
    * to Chatters was two shades of the same salmon. */
+  /* What the weather over Rumble is made of. All counts, so they share the left
+   * side; the biggest stream and the median differ by three orders of magnitude,
+   * which is exactly what the per-metric scaling is for. */
+  const CLIMATE_METRICS = [
+    { key: "n", label: "Live streams", color: "#c6f04d", axis: "left", fill: true },
+    { key: "v", label: "Total viewers", color: "#7cc4ff" },
+    { key: "w", label: "With an audience", color: "#a6da95" },
+    { key: "mx", label: "Biggest stream", color: "#f5a97f" },
+    { key: "p9", label: "90th percentile", color: "#8bd5ca" },
+    { key: "md", label: "Median stream", color: "#c6a0f6" },
+    { key: "av", label: "Mean stream", color: "#eed49f" },
+  ];
+  const CLIMATE_DEFAULT = ["n", "v"];
+
+  function climateCaption(series, now) {
+    const points = (series && series.points) || [];
+    if (!points.length) return "";
+    const latest = points[points.length - 1];
+    const bits = [
+      `${fmt(latest.n)} live right now`,
+      `${fmt(latest.v)} watching`,
+      `${fmt(latest.w)} with an audience`,
+      `median ${fmt(latest.md)} · 90th ${fmt(latest.p9)} · biggest ${fmt(latest.mx)}`,
+    ];
+    const span = Math.round((latest.t - points[0].t) / 60);
+    if (span > 0) {
+      bits.push(`${fmt(points.length)} readings over ${span < 60 ? `${span} min` : `${(span / 60).toFixed(1)} h`}`);
+    }
+    if (series.persisted === false) bits.push("not being saved to disk");
+    return bits.join(" · ");
+  }
+
+  /* How the field is spread, from the newest reading: most streams have almost
+   * nobody watching, and saying so plainly is most of the point. Drawn with the
+   * same furniture as the viewer-mix charts so the two read alike. */
+  function climateBarsHtml(series) {
+    const points = (series && series.points) || [];
+    const buckets = (series && series.buckets) || [];
+    if (!points.length || !buckets.length) return "";
+    const latest = points[points.length - 1];
+    const counts = latest.b || [];
+    const total = counts.reduce((sum, n) => sum + n, 0) || 1;
+    const shares = counts.map((count) => Math.round((1000 * count) / total) / 10);
+    const peak = Math.max(1, ...shares);
+    const bars = buckets
+      .map((bucket, i) => {
+        const count = counts[i] || 0;
+        const share = shares[i] || 0;
+        const label =
+          bucket.max == null
+            ? `${fmt(bucket.min)}+`
+            : bucket.min === bucket.max
+              ? fmt(bucket.min)
+              : `${fmt(bucket.min)}–${fmt(bucket.max)}`;
+        const height = Math.max(share ? 6 : 2, Math.round((share / peak) * 108));
+        const tip = `${label} watching: ${fmt(count)} streams (${share}%)`;
+        return `<div class="chart-col" title="${escapeHtml(tip)}">
+          <span class="chart-pct">${
+            count ? `<span class="chart-n">${fmt(count)}</span><span class="chart-p">${share}%</span>` : ""
+          }</span>
+          <span class="chart-bar-slot"><span class="chart-bar" style="height:${height}px"></span></span>
+          <span class="chart-x">${escapeHtml(label)}</span>
+        </div>`;
+      })
+      .join("");
+    const quiet = counts[0] || 0;
+    return `<div class="chart-grid"><figure class="chart">
+      <figcaption>
+        <strong>Streams by audience size, now</strong>
+        <span>${fmt(latest.n)} live</span>
+      </figcaption>
+      <div class="chart-plot" aria-label="Live streams by audience size">${bars}</div>
+      <p class="chart-stand">${escapeHtml(
+        `${fmt(quiet)} of ${fmt(latest.n)} live streams have nobody watching; the biggest has ${fmt(latest.mx)}.`
+      )}</p>
+    </figure></div>`;
+  }
+
   const CATEGORY_COLORS = ["#ff5d6e", "#a6da95", "#91d7e3", "#f5bde6"];
   const HISTORY_DEFAULT = ["v", "r"];
 
@@ -1245,8 +1323,13 @@
   }
 
   /** Every metric the series actually carries, category ranks included. */
-  function availableMetrics(points, categoryLabels, context) {
+  function availableMetrics(points, categoryLabels, context, registry) {
     const out = [];
+    /* A different kind of series brings its own metrics — the climate is not
+     * made of viewers and ranks — but everything below this line is the same. */
+    if (registry) {
+      return registry.filter((meta) => points.some((p) => p[meta.key] != null));
+    }
     for (const meta of HISTORY_METRICS) {
       if (points.some((p) => p[meta.key] != null)) out.push(meta);
     }
@@ -1369,7 +1452,7 @@
    * down the left. A metric alone on its side gets a full labelled axis; when
    * several share one, each prints its own range in its own colour, because
    * viewers in the thousands and engagement near 2% have no common ruler. */
-  function historyModel(points, enabled, categoryLabels, scales, currentPrimary) {
+  function historyModel(points, enabled, categoryLabels, scales, currentPrimary, registry) {
     const scale = Object.assign({}, HISTORY_SCALE_DEFAULT, scales || {});
     const context = categoryContext(points, categoryLabels, currentPrimary);
     const W = 720;
@@ -1385,14 +1468,14 @@
     const t1 = points.length ? points[points.length - 1].t : 1;
     const span = Math.max(1, t1 - t0);
     const wanted = enabled && enabled.length ? enabled : HISTORY_DEFAULT;
-    const offered = availableMetrics(points, categoryLabels, context);
+    const offered = availableMetrics(points, categoryLabels, context, registry);
     let metrics = offered.filter((m) => wanted.indexOf(m.key) >= 0);
     /* A choice saved before the category metrics were merged names lines that
      * no longer exist; fall back rather than draw an empty box — to the usual
      * pair, or to whatever this series does carry. */
     if (!metrics.length) {
       metrics = offered.filter((m) => HISTORY_DEFAULT.indexOf(m.key) >= 0);
-      if (!metrics.length && offered.length) metrics = [offered[0]];
+      if (!metrics.length && offered.length) metrics = offered.slice(0, 2);
     }
 
     const lines = metrics.map((meta) => {
@@ -1630,8 +1713,8 @@
    * chart carries the numbers for the metrics drawn against it, in their own
    * colours. The guide and markers are drawn hidden — the hover handler moves
    * them. */
-  function historySvg(points, startedAt, enabled, categoryLabels, scales, currentPrimary) {
-    const m = historyModel(points, enabled, categoryLabels, scales, currentPrimary);
+  function historySvg(points, startedAt, enabled, categoryLabels, scales, currentPrimary, registry) {
+    const m = historyModel(points, enabled, categoryLabels, scales, currentPrimary, registry);
     const { pad, plotH, plotW, W, H } = m;
     const right = W - pad.r;
     const floor = pad.t + plotH;
@@ -2027,6 +2110,8 @@
         <div class="mode-tabs" data-rr="modeTabs" hidden>
           <button type="button" class="tab-btn active" data-mode="rank">Rank a stream</button>
           <button type="button" class="tab-btn" data-mode="recordings">Recordings</button>
+          <button type="button" class="tab-btn" data-mode="climate">Streaming climate</button>
+          <button type="button" class="tab-btn" data-mode="channels">Watched channels</button>
         </div>
         <form class="search" data-rr="form">
           <label for="rr-url">Stream URL</label>
@@ -2063,6 +2148,33 @@
             <p data-rr="recordingsNote"></p>
           </div>
           <ol class="recording-list" data-rr="recordingList"></ol>
+        </section>
+        <section class="climate" data-rr="climateWrap" hidden>
+          <div class="charts-head">
+            <h3>Streaming climate</h3>
+            <p data-rr="climateNote"></p>
+          </div>
+          <div class="history-controls">
+            <div class="history-ranges" data-rr="climateRange"></div>
+            <details class="metric-picker" data-rr="climateMetrics">
+              <summary>Metrics</summary>
+              <div class="metric-list" data-rr="climateMetricList"></div>
+            </details>
+          </div>
+          <div class="history-chart" data-rr="climateChart"></div>
+          <div class="chart-stack" data-rr="climateBars"></div>
+        </section>
+        <section class="channels" data-rr="channelsWrap" hidden>
+          <div class="charts-head">
+            <h3>Watched channels</h3>
+            <p data-rr="channelsNote"></p>
+          </div>
+          <form class="channel-add" data-rr="channelForm">
+            <input data-rr="channelUrl" type="text" autocomplete="off" spellcheck="false"
+              placeholder="https://rumble.com/c/ChannelName">
+            <button type="submit">Watch</button>
+          </form>
+          <ol class="recording-list" data-rr="channelList"></ol>
         </section>
         <div class="progress" data-rr="progress" hidden>
           <div class="progress-track">
@@ -2162,6 +2274,8 @@
     const historyWrap = $("historyWrap");
     const modeTabs = $("modeTabs");
     const recordingsWrap = $("recordingsWrap");
+    const climateWrap = $("climateWrap");
+    const channelsWrap = $("channelsWrap");
     const apiDot = $("apiDot");
     const apiLabel = $("apiLabel");
     let rawPayload = null;
@@ -2183,6 +2297,10 @@
     let historyView = null;
     let recordings = null;
     let mode = "rank";
+    let climateTimer = null;
+    let climateMinutes = 360;
+    let climateMetrics = null;
+    let lastClimate = null;
 
     function storageGet(key, fallback) {
       try {
@@ -2932,11 +3050,219 @@
       return (watching && watching.streamed_on_ts) || null;
     }
 
+    /* --- streaming climate ------------------------------------------------
+     * The weather comes from the same catalog walk that ranks recordings, so
+     * this is a read of something already being written. It moves at that
+     * cadence, not the 30s one. */
+    const CLIMATE_POLL_MS = 60_000;
+    const CLIMATE_RANGES = [
+      { label: "1h", minutes: 60 },
+      { label: "6h", minutes: 360 },
+      { label: "24h", minutes: 1440 },
+      { label: "All", minutes: 0 },
+    ];
+
+    function enabledClimateMetrics() {
+      if (climateMetrics) return climateMetrics;
+      const saved = storageGet("rr-climate-metrics", "");
+      climateMetrics = saved ? saved.split(",").filter(Boolean) : CLIMATE_DEFAULT.slice();
+      return climateMetrics;
+    }
+
+    function stopClimatePolling() {
+      if (climateTimer) {
+        clearTimeout(climateTimer);
+        climateTimer = null;
+      }
+    }
+
+    async function pollClimate() {
+      if (!climateWrap) return;
+      let series = null;
+      try {
+        const query = `points=600${climateMinutes ? `&minutes=${climateMinutes}` : ""}`;
+        const res = await fetch(`${localApiBase()}/api/climate?${query}`);
+        if (res.ok) series = await res.json();
+      } catch {
+        series = null;
+      }
+      lastClimate = series;
+      renderClimate(series);
+      if (mode === "climate") climateTimer = setTimeout(pollClimate, CLIMATE_POLL_MS);
+    }
+
+    function renderClimate(series) {
+      if (!climateWrap) return;
+      const note = $("climateNote");
+      const chart = $("climateChart");
+      const bars = $("climateBars");
+      if (!series || !(series.points || []).length) {
+        chart.innerHTML = "";
+        bars.innerHTML = "";
+        note.textContent = isFull()
+          ? "Nothing measured yet — the first reading lands with the next catalog walk."
+          : "The climate is a Full feature: it comes from the local app walking the live catalog.";
+        return;
+      }
+      renderClimateRanges();
+      renderClimateMetrics(series.points);
+      chart.innerHTML = historySvg(
+        series.points,
+        null,
+        enabledClimateMetrics(),
+        {},
+        historyScales(),
+        null,
+        CLIMATE_METRICS
+      );
+      bars.innerHTML = climateBarsHtml(series);
+      note.textContent = climateCaption(series);
+    }
+
+    function renderClimateRanges() {
+      const host = $("climateRange");
+      if (!host || host.dataset.built === "1") return;
+      host.dataset.built = "1";
+      host.innerHTML = CLIMATE_RANGES.map(
+        (r) =>
+          `<button type="button" class="tab-btn${r.minutes === climateMinutes ? " active" : ""}" data-climate-minutes="${r.minutes}">${r.label}</button>`
+      ).join("");
+      host.querySelectorAll("[data-climate-minutes]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          climateMinutes = Number(btn.getAttribute("data-climate-minutes")) || 0;
+          host.querySelectorAll("[data-climate-minutes]").forEach((other) => {
+            other.classList.toggle("active", other === btn);
+          });
+          pollClimate();
+        });
+      });
+    }
+
+    function renderClimateMetrics(points) {
+      const host = $("climateMetricList");
+      if (!host) return;
+      const available = CLIMATE_METRICS.filter((meta) => points.some((p) => p[meta.key] != null));
+      const signature = available.map((meta) => meta.key).join(",");
+      const on = enabledClimateMetrics();
+      if (host.dataset.keys === signature) {
+        host.querySelectorAll("input").forEach((box) => {
+          box.checked = on.indexOf(box.value) >= 0;
+        });
+        return;
+      }
+      host.dataset.keys = signature;
+      host.innerHTML = available
+        .map(
+          (meta) =>
+            `<label class="metric-item"><input type="checkbox" value="${escapeHtml(meta.key)}"${
+              on.indexOf(meta.key) >= 0 ? " checked" : ""
+            }><span class="key" style="background:${meta.color}"></span>${escapeHtml(meta.label)}</label>`
+        )
+        .join("");
+      host.querySelectorAll("input").forEach((box) => {
+        box.addEventListener("change", () => {
+          const keys = [...host.querySelectorAll("input:checked")].map((b) => b.value);
+          if (!keys.length) {
+            box.checked = true;
+            return;
+          }
+          climateMetrics = keys;
+          storageSet("rr-climate-metrics", keys.join(","));
+          renderClimate(lastClimate);
+        });
+      });
+    }
+
+    /* --- watched channels --------------------------------------------------
+     * Watching costs nothing per channel: every walk already says which channel
+     * each live stream belongs to, so this is a list to match against, not a
+     * thing to poll. */
+    async function loadChannels() {
+      if (!channelsWrap) return;
+      const note = $("channelsNote");
+      const list = $("channelList");
+      let data = null;
+      try {
+        const res = await fetch(`${localApiBase()}/api/channels`);
+        if (res.ok) data = await res.json();
+      } catch {
+        data = null;
+      }
+      if (!data) {
+        list.innerHTML = "";
+        note.textContent = isFull()
+          ? "Could not read the watch list — is the local app still running?"
+          : "Watching channels is a Full feature: the local app is what does the watching.";
+        return;
+      }
+      const channels = data.channels || [];
+      note.textContent = channels.length
+        ? `${fmt(channels.length)} watched · their streams record themselves when they go live`
+        : "Nothing watched yet. Add a channel and its streams record themselves.";
+      list.innerHTML = channels.map(channelRow).join("");
+      list.querySelectorAll("[data-unwatch]").forEach((btn) => {
+        btn.addEventListener("click", () => unwatchChannel(btn.getAttribute("data-unwatch")));
+      });
+    }
+
+    function channelRow(entry) {
+      const facts = [];
+      if (entry.recording_now) facts.push("recording now");
+      else if (entry.last_live_at) facts.push(`last live ${clockAt(entry.last_live_at)}`);
+      else facts.push("not seen live yet");
+      if (entry.last_title) facts.push(entry.last_title);
+      const name = entry.name || String(entry.url).split("/").pop();
+      return `<li class="${entry.recording_now ? "tracked" : ""}">
+        <span class="recording">
+          <strong>${escapeHtml(name)}${
+            entry.recording_now ? ' <span class="edition">live</span>' : ""
+          }</strong>
+          <span class="recording-facts">${escapeHtml(facts.join(" · "))}</span>
+        </span>
+        <a class="text-btn" href="${escapeHtml(entry.url)}" target="_blank" rel="noopener">Open</a>
+        <button type="button" class="text-btn" data-unwatch="${escapeHtml(entry.url)}">Unwatch</button>
+      </li>`;
+    }
+
+    async function watchChannel(url) {
+      const note = $("channelsNote");
+      try {
+        const res = await fetch(`${localApiBase()}/api/channels`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url }),
+        });
+        const body = await res.json();
+        if (!res.ok) {
+          note.textContent = body.error || "That did not look like a channel URL.";
+          return false;
+        }
+      } catch {
+        note.textContent = "Could not reach the local app.";
+        return false;
+      }
+      loadChannels();
+      return true;
+    }
+
+    async function unwatchChannel(url) {
+      try {
+        await fetch(`${localApiBase()}/api/channels`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url, remove: true }),
+        });
+      } catch {
+        /* nothing to do — the list reload will show the truth */
+      }
+      loadChannels();
+    }
+
     /* Two modes on one page: ranking a stream, and reading one that was
      * recorded earlier. Only Full has a server to ask, so Lite never sees the
      * tabs at all. */
     function setMode(next) {
-      mode = next === "recordings" ? "recordings" : "rank";
+      mode = ["recordings", "climate", "channels"].indexOf(next) >= 0 ? next : "rank";
       if (modeTabs) {
         modeTabs.querySelectorAll("[data-mode]").forEach((btn) => {
           btn.classList.toggle("active", btn.getAttribute("data-mode") === mode);
@@ -2944,18 +3270,30 @@
       }
       const ranking_ = mode === "rank";
       if (form) form.hidden = !ranking_;
-      if (recordingsWrap) recordingsWrap.hidden = ranking_;
+      if (recordingsWrap) recordingsWrap.hidden = mode !== "recordings";
+      if (climateWrap) climateWrap.hidden = mode !== "climate";
+      if (channelsWrap) channelsWrap.hidden = mode !== "channels";
       /* The hero, scores, chat and leaderboard all describe a live rank, which
        * a recording does not have — so they go with the Rank tab. */
       if (resultEl) resultEl.hidden = !ranking_ || !lastPayload;
+      /* The timeline belongs to a stream, so it is only on screen for the two
+       * tabs that are about one. */
+      if (historyWrap && mode !== "rank" && mode !== "recordings") historyWrap.hidden = true;
+      if (mode !== "climate") stopClimatePolling();
+
       if (ranking_) {
         /* Back to the stream being tracked — that is what this tab is about. */
         showTrackedHistory();
-      } else {
+      } else if (mode === "recordings") {
         /* The chart stays put if a recording is already open; otherwise there
          * is nothing to draw until one is picked. */
         if (historyWrap && !historyView) historyWrap.hidden = true;
         loadRecordings();
+      } else if (mode === "climate") {
+        renderClimate(lastClimate);
+        pollClimate();
+      } else {
+        loadChannels();
       }
     }
 
@@ -3546,6 +3884,16 @@
         if (autoBox && autoBox.checked) scheduleAuto();
       });
     }
+    const channelForm = $("channelForm");
+    if (channelForm) {
+      channelForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const field = $("channelUrl");
+        const url = (field.value || "").trim();
+        if (!url) return;
+        if (await watchChannel(url)) field.value = "";
+      });
+    }
     if (modeTabs && isFull()) {
       modeTabs.hidden = false;
       modeTabs.querySelectorAll("[data-mode]").forEach((btn) => {
@@ -3704,6 +4052,9 @@
     categoryContext,
     maybeStillLive,
     recordingUrl,
+    climateCaption,
+    climateBarsHtml,
+    CLIMATE_METRICS,
     historyCaption,
     historyExportUrl,
     primarySlugFromPoints,

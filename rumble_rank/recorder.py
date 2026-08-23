@@ -47,6 +47,8 @@ class Recorder(threading.Thread):
         *,
         every: int = RANK_EVERY,
         sampler=None,
+        climate_store=None,
+        channels=None,
         on_track=None,
         on_finish=None,
         walker=catalog,
@@ -56,6 +58,8 @@ class Recorder(threading.Thread):
         self.store = store
         self.every = every
         self.sampler = sampler
+        self.climate_store = climate_store
+        self.channels = channels
         self._on_track = on_track
         self._on_finish = on_finish
         self.walk = walker
@@ -63,8 +67,14 @@ class Recorder(threading.Thread):
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._wake = threading.Event()
-        self._stream: dict | None = None
+        #: Everything being recorded, keyed by video id. The primary is the one
+        #: the 30s sampler and the chat watcher follow — they can only follow
+        #: one — while the rest get a rank each cycle off the same walk.
+        self._streams: dict[str, dict] = {}
+        self._primary: str | None = None
         self.ranks = 0
+        self.cycles = 0
+        self.last_climate: dict | None = None
         self.last_rank_at: float | None = None
         self.last_error: str | None = None
         self.finished_reason: str | None = None
@@ -81,7 +91,12 @@ class Recorder(threading.Thread):
         cost.
         """
         with self._lock:
-            self._stream = dict(stream) if stream else None
+            if stream:
+                key = str(stream.get("video_id"))
+                self._streams[key] = dict(stream)
+                self._primary = key
+            else:
+                self._primary = None
             self._unreachable_since = None
             self.finished_reason = None
         if self.sampler is not None:
@@ -91,23 +106,48 @@ class Recorder(threading.Thread):
         if rank_now or not stream:
             self._wake.set()
 
+    def add(self, stream: dict) -> None:
+        """Record this too, without taking the sampler off the primary."""
+        if not stream or not stream.get("video_id"):
+            return
+        with self._lock:
+            key = str(stream["video_id"])
+            if key in self._streams:
+                return
+            self._streams[key] = dict(stream)
+            if self._primary is None:
+                self._primary = key
+        if self._on_track:
+            self._on_track(dict(stream))
+
+    def recordings(self) -> list[dict]:
+        with self._lock:
+            return [dict(stream) for stream in self._streams.values()]
+
     @property
     def tracking(self) -> dict | None:
+        """The primary recording — what the sampler and chat watcher follow."""
         with self._lock:
-            return dict(self._stream) if self._stream else None
+            if self._primary is None:
+                return None
+            found = self._streams.get(self._primary)
+            return dict(found) if found else None
 
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
 
-    def finish(self, reason: str) -> None:
-        """Retire the current stream: it ended, or it will not answer."""
-        stream = self.tracking
+    def finish(self, reason: str, video_id: object = None) -> None:
+        """Retire a stream: it ended, or it will not answer."""
         with self._lock:
-            self._stream = None
+            key = str(video_id) if video_id is not None else self._primary
+            stream = self._streams.pop(key, None) if key else None
             self.finished_reason = reason
-        if self.sampler is not None:
-            self.sampler.track(None)
+            was_primary = key == self._primary
+            if was_primary:
+                self._primary = next(iter(self._streams), None)
+        if was_primary and self.sampler is not None:
+            self.sampler.track(int(self._primary) if self._primary else None)
         if stream:
             self.store.note(stream.get("video_id"), {"ended_at": round(self._clock(), 1), "ended_because": reason})
             if self._on_finish:
@@ -117,6 +157,18 @@ class Recorder(threading.Thread):
         stream = self.tracking
         return {
             "recording": bool(stream),
+            "recordings": [
+                {
+                    "video_id": item.get("video_id"),
+                    "title": item.get("title"),
+                    "url": item.get("url"),
+                    "from_channel": item.get("from_channel"),
+                    "primary": str(item.get("video_id")) == str((stream or {}).get("video_id")),
+                }
+                for item in self.recordings()
+            ],
+            "cycles": self.cycles,
+            "climate": self.last_climate,
             "video_id": (stream or {}).get("video_id"),
             "title": (stream or {}).get("title"),
             "url": (stream or {}).get("url"),
@@ -130,9 +182,13 @@ class Recorder(threading.Thread):
 
     # ----------------------------------------------------------------- work
 
-    def rank_once(self) -> dict | None:
-        """One cycle: is it still live, where does it sit, write that down."""
-        stream = self.tracking
+    def rank_once(self, stream: dict | None = None, cards: list | None = None) -> dict | None:
+        """Rank one stream: is it still live, where does it sit, write that down.
+
+        `cards` is the live catalog if the caller already walked it — one walk
+        serves every recording, and the climate, in the same cycle.
+        """
+        stream = stream or self.tracking
         if not stream:
             return None
         video_id = stream.get("video_id")
@@ -147,12 +203,12 @@ class Recorder(threading.Thread):
                 since = self._unreachable_since
             self.last_error = "watching-now did not answer"
             if now - since > UNREACHABLE_GIVE_UP:
-                self.finish("unreachable")
+                self.finish("unreachable", video_id)
             return None
         with self._lock:
             self._unreachable_since = None
         if not live["is_live"]:
-            self.finish("ended")
+            self.finish("ended", video_id)
             return None
 
         # Stamped at the end of the cycle, not the start: a catalog walk takes
@@ -172,7 +228,8 @@ class Recorder(threading.Thread):
         if page.get("likes") is not None:
             point["l"] = page["likes"]
 
-        cards = self.walk.live_catalog()
+        if cards is None:
+            cards = self.walk.live_catalog()
         if cards:
             placed = self.walk.rank_in(cards, video_id, live["viewers"])
             if placed["rank"]:
@@ -198,6 +255,11 @@ class Recorder(threading.Thread):
 
         finished = self._clock()
         point["t"] = finished
+        if page.get("channel_url") and not stream.get("channel_url"):
+            with self._lock:
+                held = self._streams.get(str(video_id))
+                if held is not None:
+                    held["channel_url"] = page["channel_url"]
         stored = self.store.record(video_id, point)
         if stored:
             self.ranks += 1
@@ -218,6 +280,7 @@ class Recorder(threading.Thread):
                     "url": url,
                     "slug": page.get("slug") or stream.get("slug"),
                     "categories": labels,
+                    "channel_url": page.get("channel_url"),
                     # It is live right now, whatever an earlier run concluded.
                     "ended_at": None,
                     "ended_because": None,
@@ -225,15 +288,64 @@ class Recorder(threading.Thread):
             )
         return stored
 
+    def cycle(self) -> dict | None:
+        """One walk of the live catalog, put to every use there is for it.
+
+        The walk is the expensive part — dozens of page fetches — so climate,
+        watched channels and every recording's rank all come out of the same
+        one rather than each asking for its own.
+        """
+        self.cycles += 1
+        recordings = self.recordings()
+        wants_walk = bool(recordings) or self.climate_store is not None or self.channels is not None
+        cards = self.walk.live_catalog() if wants_walk else None
+
+        if cards and self.climate_store is not None:
+            reading = self.walk.climate(cards, self._clock())
+            self.climate_store.record_climate(reading)
+            self.last_climate = reading
+
+        if cards and self.channels is not None:
+            self._pick_up_watched(cards)
+
+        primary_point = None
+        primary_id = str((self.tracking or {}).get("video_id") or "")
+        for stream in self.recordings():
+            point = self.rank_once(stream, cards)
+            if point and str(stream.get("video_id")) == primary_id:
+                primary_point = point
+        return primary_point
+
+    def _pick_up_watched(self, cards: list[dict]) -> None:
+        """Start recording a watched channel that has gone live."""
+        already = {str(stream.get("video_id")) for stream in self.recordings()}
+        for found in self.channels.live_now(cards):
+            card = found["card"]
+            video_id = str(card.get("video_id"))
+            if video_id in already:
+                continue
+            self.channels.seen(
+                found.get("url"), video_id, card.get("title"), card.get("channel_name")
+            )
+            self.add(
+                {
+                    "video_id": card.get("video_id"),
+                    "url": card.get("url"),
+                    "slug": card.get("slug"),
+                    "title": card.get("title") or found.get("name"),
+                    "channel": card.get("channel_name") or found.get("name"),
+                    "from_channel": found.get("url"),
+                }
+            )
+            already.add(video_id)
+
     def run(self) -> None:
         while not self._stop.is_set():
             self._wake.wait(self.every)
             self._wake.clear()
             if self._stop.is_set():
                 return
-            if not self.tracking:
-                continue
             try:
-                self.rank_once()
+                self.cycle()
             except Exception as exc:  # noqa: BLE001 - a bad cycle must not end the thread
                 self.last_error = str(exc) or exc.__class__.__name__

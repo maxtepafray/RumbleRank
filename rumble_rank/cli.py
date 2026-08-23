@@ -78,6 +78,12 @@ def _parser() -> argparse.ArgumentParser:
         help="seconds between headless catalog walks (default: %(default)s)",
     )
     p.add_argument(
+        "--watch",
+        metavar="CHANNEL_URL",
+        action="append",
+        help="watch a channel and record its streams when it goes live (repeatable)",
+    )
+    p.add_argument(
         "--record",
         metavar="URL",
         help="start recording this stream immediately, browser or not",
@@ -151,6 +157,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.history:
         print(f"  data  {args.history_dir or default_dir()}")
     print("  stop  Ctrl+C")
+
+    for channel in args.watch or []:
+        from rumble_rank.server import _channels
+
+        added = _channels.add(channel) if _channels else None
+        print(f"  watch {added['url']}" if added else f"  watch not a channel URL: {channel}",
+              file=sys.stdout if added else sys.stderr)
 
     if args.record:
         started = record_stream(args.record)

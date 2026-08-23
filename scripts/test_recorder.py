@@ -227,6 +227,108 @@ live.stop()
 live.join(timeout=5)
 ok("...and stops when asked", not live.is_alive())
 
+
+# --- one walk, three jobs -------------------------------------------------------
+# The catalog walk is the expensive part of a cycle, so climate, watched channels
+# and every recording's rank must come out of the same one.
+
+from rumble_rank.channels import Channels  # noqa: E402
+from rumble_rank.climate import ClimateStore  # noqa: E402
+
+
+class CountingCatalog(FakeCatalog):
+    def __init__(self, cards, **kw):
+        super().__init__(**kw)
+        self.cards = cards
+
+    def live_catalog(self, opener=None, pause=0):
+        self.calls["live"] += 1
+        return list(self.cards)
+
+    def climate(self, cards, now=None):
+        from rumble_rank import catalog
+
+        return catalog.climate(cards, now)
+
+
+CARDS = [
+    # The stream already being recorded.
+    {"video_id": 443991722, "slug": "v7ein4w", "url": "https://rumble.com/v7ein4w-wheel.html",
+     "watching_now": 40, "channel_url": "https://rumble.com/c/Cancel", "channel_name": "Cancel"},
+    # Somebody else entirely.
+    {"video_id": 5, "slug": "v5", "url": "https://rumble.com/v5.html", "watching_now": 900,
+     "channel_url": "https://rumble.com/c/Someone", "channel_name": "Someone"},
+    # A watched channel, live with a stream nobody asked for yet. Its URL carries
+    # the tracking parameter Rumble puts on cards, which must not stop it matching.
+    {"video_id": 7, "slug": "v7", "url": "https://rumble.com/v7.html", "watching_now": 120,
+     "channel_url": "https://rumble.com/c/Watched?e9s=src_v1_cmd", "channel_name": "Watched"},
+]
+
+s8 = store("cycle")
+weather = ClimateStore(TMP / "cycle-climate")
+watch = Channels(TMP / "cycle-channels.json")
+counting = CountingCatalog(CARDS, viewers=40)
+rec8 = Recorder(s8, walker=counting, climate_store=weather, channels=watch, clock=lambda: NOW)
+rec8.track(STREAM)
+rec8.cycle()
+ok("the catalog is walked once a cycle", counting.calls["live"] == 1, counting.calls)
+ok("...and the climate written from it", len(weather.series_climate()) == 1)
+reading = weather.series_climate()[0]
+ok("climate counts the field", reading["n"] == 3 and reading["v"] == 1060, reading)
+ok("...and how it is spread", reading["mx"] == 900 and reading["b"], reading)
+ok("the recording still gets its rank", len(s8.series(STREAM["video_id"])) == 1,
+   s8.series(STREAM["video_id"]))
+
+# --- watched channels record themselves ------------------------------------------
+
+watch.add("https://rumble.com/c/Watched")
+counting.calls["live"] = 0
+rec8.cycle()
+recorded = {str(r["video_id"]) for r in rec8.recordings()}
+ok("a watched channel going live is picked up", "7" in recorded, recorded)
+ok("...off the same single walk", counting.calls["live"] == 1, counting.calls)
+ok("...and noted on the channel", watch.all()[0].get("last_video_id") == "7", watch.all())
+ok("...matched despite the tracking parameter on the card",
+   any(r.get("from_channel") == "https://rumble.com/c/Watched" for r in rec8.recordings()),
+   rec8.recordings())
+ok("a stream already being recorded is not picked up twice",
+   len([r for r in rec8.recordings() if str(r["video_id"]) == "443991722"]) == 1)
+
+watch.add("https://rumble.com/c/NotStreaming")
+rec8.cycle()
+ok("a channel that is not live starts nothing",
+   all(r.get("from_channel") != "https://rumble.com/c/NotStreaming" for r in rec8.recordings()),
+   rec8.recordings())
+
+# --- several recordings at once ----------------------------------------------------
+
+s9 = store("many")
+counting9 = CountingCatalog(CARDS, viewers=40)
+rec9 = Recorder(s9, walker=counting9, clock=lambda: NOW)
+rec9.track(STREAM)
+rec9.add({"video_id": 5, "url": "https://rumble.com/v5.html", "title": "Another"})
+counting9.calls["live"] = 0
+rec9.cycle()
+ok("every recording gets a point", len(s9.series(STREAM["video_id"])) == 1 and len(s9.series(5)) == 1)
+ok("...from one walk between them", counting9.calls["live"] == 1, counting9.calls)
+ok("the primary is still the primary", str(rec9.tracking["video_id"]) == str(STREAM["video_id"]))
+ok("...and both are listed", len(rec9.status()["recordings"]) == 2, rec9.status()["recordings"])
+
+# When one ends, the others carry on and the primary moves.
+counting9.live = False
+rec9.cycle()
+ok("an ended stream drops out", rec9.recordings() == [], rec9.recordings())
+
+s10 = store("survivor")
+counting10 = CountingCatalog(CARDS, viewers=40)
+rec10 = Recorder(s10, walker=counting10, clock=lambda: NOW)
+rec10.track(STREAM)
+rec10.add({"video_id": 5, "url": "https://rumble.com/v5.html", "title": "Another"})
+rec10.finish("ended", STREAM["video_id"])
+ok("finishing the primary promotes another", str((rec10.tracking or {}).get("video_id")) == "5",
+   rec10.tracking)
+ok("...and it keeps recording", len(rec10.recordings()) == 1)
+
 print()
 print("FAILED" if FAILURES else "all passed")
 sys.exit(1 if FAILURES else 0)

@@ -43,6 +43,9 @@ CARD_HREF = re.compile(
     r'class="(?:videostream__link|title__link)[^"]*"[^>]*href="([^"]+)"', re.I
 )
 WATCHING = re.compile(r'class="videostream__number">\s*([^<]+)', re.I)
+CARD_TITLE = re.compile(r'class="thumbnail__title[^"]*"[^>]*title="([^"]*)"', re.I)
+CHANNEL_HREF = re.compile(r'class="channel__link[^"]*"[^>]*href="([^"]+)"', re.I)
+CHANNEL_NAME = re.compile(r'class="channel__name[^"]*"[^>]*title="([^"]*)"', re.I)
 NEXT_PAGE = re.compile(r'rel=["\']?next["\']?', re.I)
 PAGE_SLUG = re.compile(
     r"^(?:https?://(?:www\.)?rumble\.com/)?(v(?!ideos)[0-9a-z]+)(?:-[^/?#]*)?(?:\.html)?(?:[?#].*)?$",
@@ -60,6 +63,7 @@ CHAT_ARGS = re.compile(r'RumbleChat\(\s*["\']([^"\']+)["\']\s*,\s*["\'][^"\']*["
 TITLE_H1 = re.compile(r'<h1 class="h1">\s*([\s\S]*?)\s*</h1>', re.I)
 TITLE_META = re.compile(r'og:title["\']?[^>]*?content=["\']([^"\']+)', re.I)
 CHANNEL = re.compile(r'class="media-heading-name[^"]*">\s*([\s\S]*?)\s*</div>', re.I)
+CHANNEL_PAGE_HREF = re.compile(r'class="media-by--a"[^>]*href="([^"]+)"', re.I)
 CANONICAL = re.compile(r'<link\s+rel=["\']canonical["\']\s+href=["\']([^"\']+)', re.I)
 HUMAN_NUMBER = re.compile(r"^([+-]?(?:\d+\.?\d*|\.\d+))([kmb])?$", re.I)
 TAGS = re.compile(r"<[^>]+>")
@@ -134,11 +138,22 @@ def parse_live_cards(html: str) -> list[dict]:
         if not video_id or not href:
             continue
         watching = WATCHING.search(block)
+        title = CARD_TITLE.search(block)
+        channel_href = CHANNEL_HREF.search(block)
+        channel_name = CHANNEL_NAME.search(block)
         cards.append(
             {
                 "video_id": int(video_id.group(1)),
                 "slug": slug_from_url(href.group(1)) or "",
+                "url": absolute_url(href.group(1)),
+                # Enough to name a stream the moment a watched channel goes
+                # live, without waiting for its first rank to read the page.
+                "title": unescape(title.group(1)) if title else "",
                 "watching_now": parse_human_number(watching.group(1)) or 0 if watching else 0,
+                # Who is streaming, so a watched channel can be spotted in the
+                # same walk that ranks everything else.
+                "channel_url": absolute_url(channel_href.group(1)) if channel_href else "",
+                "channel_name": unescape(channel_name.group(1)) if channel_name else "",
             }
         )
     return cards
@@ -197,6 +212,7 @@ def parse_stream_page(html: str, url: str = "") -> dict:
     likes = LIKES.search(html)
     title = TITLE_H1.search(html) or TITLE_META.search(html)
     channel = CHANNEL.search(html)
+    channel_href = CHANNEL_PAGE_HREF.search(html)
     primary = secondary = None
     primary_label = secondary_label = None
     for href, classes, label in CATEGORY_TAG.findall(html):
@@ -214,6 +230,9 @@ def parse_stream_page(html: str, url: str = "") -> dict:
         "chat_api": chat.group(1) if chat else None,
         "title": unescape(TAGS.sub("", title.group(1))).strip() if title else "",
         "channel_name": unescape(TAGS.sub("", channel.group(1))).strip() if channel else "",
+        # Which channel this belongs to, so a recording can be matched to a
+        # watched channel however it came to be recorded.
+        "channel_url": absolute_url(channel_href.group(1)) if channel_href else "",
         "likes": parse_human_number(likes.group(1)) if likes else None,
         "primary_category_slug": primary,
         "primary_category": primary_label,
@@ -278,6 +297,53 @@ def live_catalog(opener=None, pause: float = PAGE_PAUSE) -> list[dict]:
 
 def category_catalog(slug: str, opener=None, pause: float = PAGE_PAUSE) -> list[dict]:
     return walk(f"/category/{slug}", parse_category_cards, opener, pause)
+
+
+#: Buckets for "how big is a live stream, typically" — the same shape the page
+#: uses for its viewer-mix charts, so the two tell the same story.
+CLIMATE_BUCKETS = (
+    (0, 0), (1, 2), (3, 5), (6, 10), (11, 25), (26, 50), (51, 100),
+    (101, 250), (251, 500), (501, 1000), (1001, 2500), (2501, None),
+)
+
+
+def climate(cards: list[dict], now: float | None = None) -> dict:
+    """What livestreaming as a whole looks like at this moment.
+
+    Everything here comes off a walk that was happening anyway, so the weather
+    costs nothing beyond the arithmetic.
+    """
+    counts = sorted((card.get("watching_now") or 0) for card in cards)
+    total = sum(counts)
+    live = len(counts)
+    buckets = [0] * len(CLIMATE_BUCKETS)
+    for value in counts:
+        for i, (low, high) in enumerate(CLIMATE_BUCKETS):
+            if value >= low and (high is None or value <= high):
+                buckets[i] += 1
+                break
+
+    def at(fraction: float) -> int:
+        if not counts:
+            return 0
+        return counts[min(len(counts) - 1, int(fraction * (len(counts) - 1)))]
+
+    watched = [c for c in counts if c > 0]
+    return {
+        "t": round(now if now is not None else time.time(), 1),
+        "n": live,
+        "v": total,
+        # A handful of streams hold most of the audience, so the middle of the
+        # field and the top of it are different stories and both are worth
+        # keeping.
+        "md": at(0.5),
+        "p9": at(0.9),
+        "mx": counts[-1] if counts else 0,
+        "av": round(total / live, 1) if live else 0,
+        # How many are being watched by anyone at all.
+        "w": len(watched),
+        "b": buckets,
+    }
 
 
 def rank_in(cards: list[dict], video_id: object, viewers: int | None) -> dict:
