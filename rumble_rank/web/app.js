@@ -3296,10 +3296,22 @@
         return;
       }
       const channels = data.channels || [];
-      note.textContent = channels.length
-        ? `${fmt(channels.length)} watched · their streams record themselves when they go live`
-        : "Nothing watched yet. Add a channel and its streams record themselves.";
-      list.innerHTML = channels.map(channelRow).join("");
+      if (data.watching === false) {
+        /* The recorder is what watches. Without it this list does nothing, and
+         * a channel that sits at "not seen live yet" through an entire stream
+         * is a worse answer than saying so. */
+        note.textContent = channels.length
+          ? `${fmt(channels.length)} watched, but nothing is watching them — this app was started with --no-headless, which turns recording off.`
+          : "Recording is off (--no-headless), so watching a channel would do nothing.";
+      } else {
+        const every = data.channel_every ? ` · checked every ${elapsedLabel(data.channel_every)}` : "";
+        note.textContent = channels.length
+          ? `${fmt(channels.length)} watched · their streams record themselves when they go live${every}`
+          : "Nothing watched yet. Add a channel and its streams record themselves.";
+      }
+      list.innerHTML = channels
+        .map((entry) => channelRow({ ...entry, watching: data.watching }))
+        .join("");
       list.querySelectorAll("[data-unwatch]").forEach((btn) => {
         btn.addEventListener("click", () => unwatchChannel(btn.getAttribute("data-unwatch")));
       });
@@ -3308,6 +3320,7 @@
     function channelRow(entry) {
       const facts = [];
       if (entry.recording_now) facts.push("recording now");
+      else if (entry.watching === false) facts.push("nobody is watching for it");
       else if (entry.last_live_at) facts.push(`last live ${clockAt(entry.last_live_at)}`);
       else facts.push("not seen live yet");
       if (entry.last_title) facts.push(entry.last_title);

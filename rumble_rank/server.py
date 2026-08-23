@@ -700,7 +700,18 @@ class Handler(BaseHTTPRequestHandler):
                     if str(item.get("last_video_id")) in being_recorded
                     else None
                 )
-            return self._json(200, {"channels": watching, "count": len(watching)})
+            return self._json(
+                200,
+                {
+                    "channels": watching,
+                    "count": len(watching),
+                    # Watching is done by the recorder. Without one, a watch
+                    # list is a list and nothing more, and saying so beats
+                    # leaving someone waiting for a stream to be noticed.
+                    "watching": _recorder is not None,
+                    "channel_every": _recorder.channel_every if _recorder else None,
+                },
+            )
         if path == "/api/recording":
             if _recorder is None:
                 return self._json(404, {"error": "recording is off"})

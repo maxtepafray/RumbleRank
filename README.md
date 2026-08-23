@@ -422,6 +422,11 @@ python3 -m rumble_rank --watch https://rumble.com/c/SomeChannel
 curl -s http://127.0.0.1:8765/api/channels
 ```
 
+Watching is done by the recorder, so `--no-headless` turns it off: the list is
+still there and still editable, and the tab says plainly that nothing is
+watching it rather than leaving a channel sitting at "not seen live yet"
+through an entire stream.
+
 The list lives in `channels.json` beside your recordings, so it survives
 restarts — and it belongs to that data directory, so pointing `--history-dir`
 somewhere else gives you a different list, not a lost one. It is re-read before
