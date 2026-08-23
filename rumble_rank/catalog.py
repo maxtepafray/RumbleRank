@@ -204,6 +204,7 @@ def parse_category_cards(html: str) -> list[dict]:
 #: A channel's live tab is a JSON grid like a category page's.
 CHANNEL_GRID = re.compile(r"<rum-videos-grid\b", re.I)
 #: Rumble's livestream_status: 0 finished, 1 waiting to start, 2 live.
+STATUS_ENDED = 0
 STATUS_WAITING = 1
 STATUS_LIVE = 2
 
@@ -311,10 +312,35 @@ def watching_now(video_id: object, opener=None) -> dict | None:
             request = urllib.request.Request(url, headers=agent.headers("application/json"))
             with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT, context=_SSL) as response:
                 payload = json.loads(response.read().decode("utf-8", "replace"))
-    except (OSError, urllib.error.HTTPError, ValueError):
+    except urllib.error.HTTPError as refused:
+        # The 409 that says "Live stream not found" is an answer, and the body
+        # explains itself; anything else is a failure. Read it either way and
+        # let the error handling below decide which this is.
+        try:
+            payload = json.loads(refused.read().decode("utf-8", "replace"))
+        except (OSError, ValueError):
+            payload = {"errors": [{"code": str(refused.code)}]} if refused.code in (404, 409) else None
+    except (OSError, ValueError):
         return None
     data = (payload or {}).get("data")
     if not data:
+        # A stream that has ended is not answered with silence but with an
+        # error object, and a 200 carrying it:
+        #   {"errors":[{"code":"409","message":"Live stream not found"}]}
+        # Read as no answer, that is indistinguishable from the network being
+        # down, and a recording that has finished is never retired.
+        for error in (payload or {}).get("errors") or []:
+            code = str((error or {}).get("code") or "")
+            message = str((error or {}).get("message") or "").lower()
+            if code in {"404", "409"} or "not found" in message:
+                return {
+                    "video_id": int(video_id),
+                    "viewers": 0,
+                    "livestream_status": STATUS_ENDED,
+                    "is_live": False,
+                    "streamed_on_ts": None,
+                    "gone": True,
+                }
         return None
     status = data.get("livestream_status")
     return {

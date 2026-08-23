@@ -166,6 +166,55 @@ def boom(url):
 
 ok("a failed call is None, not a crash", C.watching_now(1, boom) is None)
 
+# A stream that has ended is not answered with silence: the service returns a
+# 409 whose body says so. Read as no answer, that is indistinguishable from the
+# network being down, and the recording is never retired.
+gone = C.watching_now(444001052, lambda url: {
+    "errors": [{"code": "409", "message": "Live stream not found", "type": "generic"}]})
+ok("'live stream not found' is an answer", gone is not None, gone)
+ok("...and the answer is that it ended", gone["is_live"] is False, gone)
+ok("...explicitly, not by omission", gone["gone"] is True, gone)
+ok("...and it keeps the id it was asked about", gone["video_id"] == 444001052, gone)
+ok("an error that is not about a missing stream is still no answer",
+   C.watching_now(1, lambda url: {"errors": [{"code": "500", "message": "oops"}]}) is None)
+ok("an error with neither code nor message is no answer",
+   C.watching_now(1, lambda url: {"errors": [{}]}) is None)
+ok("a message alone is enough", C.watching_now(1, lambda url: {
+    "errors": [{"message": "Live stream not found"}]})["gone"] is True)
+
+# ...and the 409 arrives as an HTTP status too, so the body is never reached by
+# the ordinary path. This is the whole bug: raised and swallowed as a failure,
+# an ended stream reads exactly like a network outage.
+import io  # noqa: E402
+import urllib.error  # noqa: E402
+import urllib.request  # noqa: E402
+
+BODY = b'{"errors":[{"code":"409","message":"Live stream not found","type":"generic"}]}'
+real_urlopen = urllib.request.urlopen
+
+
+def refuse(status, body):
+    def opener(request, **kwargs):
+        raise urllib.error.HTTPError(
+            "https://wn0.rumble.com/", status, "Conflict", {}, io.BytesIO(body))
+    return opener
+
+
+try:
+    urllib.request.urlopen = refuse(409, BODY)
+    raised = C.watching_now(444001052)
+    ok("a 409 status is read, not swallowed", raised is not None, raised)
+    ok("...and says the stream ended", raised and raised["gone"] is True, raised)
+
+    urllib.request.urlopen = refuse(409, b"not json at all")
+    ok("a 409 with an unreadable body is still a 409",
+       (C.watching_now(1) or {}).get("gone") is True)
+
+    urllib.request.urlopen = refuse(503, b"upstream down")
+    ok("a 503 is a failure, not an ending", C.watching_now(1) is None)
+finally:
+    urllib.request.urlopen = real_urlopen
+
 # --- the two implementations must agree ------------------------------------------
 
 fixtures = Path(sys.argv[1]) if len(sys.argv) > 1 else None

@@ -157,6 +157,17 @@ ok("...which is written down", s2.meta(STREAM["video_id"]).get("ended_because") 
    s2.meta(STREAM["video_id"]))
 ok("...and does not walk the catalog", fake2.calls["live"] == 0, fake2.calls)
 
+# --- a stream the service says is gone ------------------------------------------
+
+s2b = store("gone")
+fake2b = FakeCatalog()
+fake2b.live = False
+rec2b = Recorder(s2b, walker=fake2b, clock=lambda: NOW)
+rec2b.track(STREAM)
+rec2b.rank_once()
+ok("a stream that is not live is retired", rec2b.tracking is None)
+ok("...as ended", rec2b.finished_reason == "ended", rec2b.finished_reason)
+
 # --- a stream that will not answer ----------------------------------------------
 
 s3 = store("silent")
@@ -175,6 +186,34 @@ clock["t"] = NOW + 3600
 rec3.rank_once()
 ok("a long one gives up", rec3.tracking is None)
 ok("...for a different reason", rec3.finished_reason == "unreachable", rec3.finished_reason)
+
+# One stream answering must not reset the patience owed to another. Several
+# recordings run at once, and with one clock between them a single live stream
+# keeps every dead one alive.
+s3b = store("mixed-silence")
+fake3b = FakeCatalog()
+
+
+def answer_for_one(video_id, opener=None):
+    fake3b.calls["watching"] += 1
+    if int(video_id) != 1:
+        return None
+    return {"video_id": 1, "viewers": 40, "livestream_status": 2,
+            "is_live": True, "streamed_on_ts": NOW - 3600}
+
+
+fake3b.watching_now = answer_for_one
+clock3b = {"t": NOW}
+rec3b = Recorder(s3b, walker=fake3b, clock=lambda: clock3b["t"])
+rec3b.track({**STREAM, "video_id": 1})
+rec3b.add({**STREAM, "video_id": 2, "slug": "v2", "url": "https://rumble.com/v2.html"})
+for offset in (0, 60, 900, 3600):
+    clock3b["t"] = NOW + offset
+    rec3b.rank_once(stream={**STREAM, "video_id": 1})
+    rec3b.rank_once(stream={**STREAM, "video_id": 2})
+ids = {str(r["video_id"]) for r in rec3b.recordings()}
+ok("the stream that answers keeps recording", "1" in ids, ids)
+ok("...and the silent one is still let go", "2" not in ids, ids)
 
 # Recovering before the deadline resets the patience.
 s4 = store("recovers")

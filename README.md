@@ -391,6 +391,12 @@ curl -s http://127.0.0.1:8765/api/recording
   given half an hour before being given up on — silence is not the same as over.
 - **It resumes on startup.** A reboot or an update picks the newest recording
   back up if that stream is still live, so a 24/7 channel keeps one timeline.
+- **"Live stream not found" is an answer.** Rumble retires an ended stream by
+  refusing the watching-now call with a 409, and the recorder has to tell that
+  apart from the network being down — one means stop, the other means wait.
+  Silence is given half an hour before a recording is let go, and each
+  recording is timed on its own: with one clock between them, a single live
+  stream keeps every dead one alive.
 - **A rank is only recorded against a complete walk.** A page that fails is
   retried, and if the walk still ends early the point keeps its viewers and
   chat but carries no rank — a stream measured against a fifth of the field

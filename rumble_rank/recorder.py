@@ -95,7 +95,9 @@ class Recorder(threading.Thread):
         self.last_rank_at: float | None = None
         self.last_error: str | None = None
         self.finished_reason: str | None = None
-        self._unreachable_since: float | None = None
+        #: Per stream: with one clock for all of them, a single live stream
+        #: answering resets the give-up timer for every stream that is not.
+        self._unreachable_since: dict[str, float] = {}
 
     # ------------------------------------------------------------- lifecycle
 
@@ -114,7 +116,7 @@ class Recorder(threading.Thread):
                 self._primary = key
             else:
                 self._primary = None
-            self._unreachable_since = None
+            self._unreachable_since.pop(str((stream or {}).get("video_id")), None)
             self.finished_reason = None
         if self.sampler is not None:
             self.sampler.track((stream or {}).get("video_id"))
@@ -159,6 +161,8 @@ class Recorder(threading.Thread):
         with self._lock:
             key = str(video_id) if video_id is not None else self._primary
             stream = self._streams.pop(key, None) if key else None
+            if key:
+                self._unreachable_since.pop(key, None)
             self.finished_reason = reason
             was_primary = key == self._primary
             if was_primary:
@@ -212,18 +216,17 @@ class Recorder(threading.Thread):
 
         live = self.walk.watching_now(video_id)
         now = self._clock()
+        key = str(video_id)
         if live is None:
             # Unreachable is not the same as ended; give the network a while.
             with self._lock:
-                if self._unreachable_since is None:
-                    self._unreachable_since = now
-                since = self._unreachable_since
+                since = self._unreachable_since.setdefault(key, now)
             self.last_error = "watching-now did not answer"
             if now - since > UNREACHABLE_GIVE_UP:
                 self.finish("unreachable", video_id)
             return None
         with self._lock:
-            self._unreachable_since = None
+            self._unreachable_since.pop(key, None)
 
         waiting = live.get("livestream_status") == catalog.STATUS_WAITING
         if not live["is_live"] and not waiting:
