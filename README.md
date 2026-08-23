@@ -522,7 +522,7 @@ shared, because Windows has no `fork`, no `/proc`, and no `SIGTERM`.
 | State | `$XDG_RUNTIME_DIR`, `~/.local/state` | `%LOCALAPPDATA%\RumbleRank` |
 | Stop | `SIGTERM` | a named event the instance waits on |
 | Login entry | XDG `.desktop` file | `HKCU\…\Run` registry value |
-| Tray | D-Bus StatusNotifierItem | `Shell_NotifyIcon` on a hidden window |
+| Tray | D-Bus StatusNotifierItem (KDE, XFCE, GNOME + AppIndicator) | `Shell_NotifyIcon` on a hidden window |
 
 `--daemon` double-forks on Linux, so the server outlives the terminal that
 started it and can never pick up a controlling terminal again. Windows cannot
@@ -611,6 +611,30 @@ same drawing, with its bytes swapped to the order a Windows bitmap wants.
 A desktop with no tray on it is a fact, not a failure. If there is no session
 bus, nothing owning `org.kde.StatusNotifierWatcher`, or no shell to accept the
 icon, the server says so once and carries on serving without one.
+
+**GNOME and Ubuntu.** GNOME removed the tray: a stock GNOME session has no
+`StatusNotifierWatcher` on the bus at all, and Rumble Rank reports
+`tray  no icon — this desktop has no system tray` and keeps recording. Ubuntu
+ships the AppIndicator extension, which provides one, and the icon appears in
+the top bar as it does anywhere else. On another distribution's GNOME, install
+it:
+
+```bash
+sudo apt install gnome-shell-extension-appindicator   # Debian
+gnome-extensions enable ubuntu-appindicators@ubuntu.com
+```
+
+The extension only loads at the start of a session, so log out and back in
+rather than expecting it to appear.
+
+Two things about GNOME are worth knowing, because they decided how the icon is
+built. It asks for more of the protocol than KDE does — `Introspect`,
+`Properties.Get`, `GetGroupProperties` and `AboutToShow`, none of which KDE ever
+calls — and panels in the AppIndicator family look up a *named* icon in the
+theme rather than reading the pixels handed over on D-Bus. So the icon is
+written into `~/.local/share/icons/hicolor` as a PNG as well as being sent as a
+pixmap, and the name is only claimed once the file is really there: a panel that
+cannot find a named icon shows a gap rather than falling back.
 
 ---
 

@@ -229,6 +229,52 @@ ok("the accent survives as itself",
    (green[2], green[1], green[0]) == T.ACCENT, list(green))
 ok("...with alpha last", green[3] == 0xFF)
 
+# The same drawing has to exist as a file too, because a panel that reads only
+# named icons will not look at the pixmaps it was handed.
+png = T.png_bytes(T.draw_icon(22, False), 22)
+ok("a png starts with the png signature", png[:8] == b"\x89PNG\r\n\x1a\n", png[:8])
+ok("...declares its size in the header",
+   struct.unpack(">II", png[16:24]) == (22, 22), struct.unpack(">II", png[16:24]))
+ok("...says 8-bit RGBA", png[24] == 8 and png[25] == 6, [png[24], png[25]])
+# IEND is a zero length, the name, and its checksum: twelve bytes, not eight.
+ok("...and ends with IEND", png[-12:] == b"\x00\x00\x00\x00IEND\xaeB`\x82", png[-12:])
+# Every chunk carries a CRC, and a viewer will reject the file if one is wrong.
+import binascii  # noqa: E402
+
+
+def chunks(data):
+    at = 8
+    while at < len(data):
+        length = struct.unpack(">I", data[at : at + 4])[0]
+        kind = data[at + 4 : at + 8]
+        body = data[at + 4 : at + 8 + length]
+        crc = struct.unpack(">I", data[at + 8 + length : at + 12 + length])[0]
+        yield kind, crc == (binascii.crc32(body) & 0xFFFFFFFF)
+        at += 12 + length
+
+
+seen = list(chunks(png))
+ok("every chunk's checksum is right", all(good for _, good in seen), seen)
+ok("...and they are the four expected",
+   [k for k, _ in seen] == [b"IHDR", b"IDAT", b"IEND"], [k for k, _ in seen])
+ok("the recording icon is a different file",
+   T.png_bytes(T.draw_icon(22, True), 22) != png)
+
+import tempfile  # noqa: E402
+from pathlib import Path as _Path  # noqa: E402
+
+theme = _Path(tempfile.mkdtemp(prefix="rr-icons-"))
+ok("icons install", T.install_icon(theme) is True)
+installed = sorted(q.name for q in theme.glob("*/apps/*.png"))
+ok("...both states, at every size", len(installed) == 6, installed)
+ok("...named as the item claims",
+   {T.icon_name_for(False) + ".png", T.icon_name_for(True) + ".png"} == set(installed),
+   installed)
+ok("...and each is a real png",
+   all(q.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n" for q in theme.glob("*/apps/*.png")))
+# A theme that cannot be written must not leave the item naming a missing icon.
+ok("an unwritable theme installs nothing", T.install_icon("/proc/nope/icons") is False)
+
 sizes = {(w, h) for w, h, _ in T.icon_pixmaps(False)}
 ok("the icon is offered at more than one size", len(sizes) > 1, sizes)
 ok("...and each is the length its dimensions claim",
@@ -297,8 +343,15 @@ for name in ("Category", "Id", "Status", "IconPixmap", "ToolTip", "Menu", "ItemI
     ok(f"...including {name}", name in props, sorted(props))
 ok("the menu is pointed at by object path", props["Menu"] == D.Variant("o", T.MENU_PATH))
 ok("a left click activates rather than opening the menu", props["ItemIsMenu"].value is False)
-ok("the icon is offered as pixels, not a theme name",
-   props["IconName"].value == "" and len(props["IconPixmap"].value) > 0)
+ok("the icon is always offered as pixels", len(props["IconPixmap"].value) > 0)
+ok("...and is only named when the name was really installed",
+   bool(props["IconName"].value) == icon.named, [props["IconName"].value, icon.named])
+icon.named = False
+ok("an uninstalled theme claims no name",
+   icon.item_properties()["IconName"].value == "")
+icon.named = True
+ok("...and an installed one names the state it is in",
+   icon.item_properties()["IconName"].value == T.icon_name_for(icon.recording))
 # Everything in that dict has to survive marshalling, or the panel sees nothing.
 ok("...and all of it marshals", len(D.marshal("a{sv}", [props])) > 0)
 

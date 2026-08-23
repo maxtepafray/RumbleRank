@@ -98,6 +98,74 @@ def argb_to_bgra(pixels: bytes) -> bytes:
     return bytes(out)
 
 
+def png_bytes(pixels: bytes, size: int) -> bytes:
+    """The icon as a PNG, written by hand out of zlib and four chunks.
+
+    A tray icon has to be handed over as pixels on D-Bus, but a panel that
+    prefers a *named* icon looks for a file in the theme — so the same drawing
+    has to exist both ways. PNG is simple enough to emit directly: a header, a
+    zlib stream of filtered scanlines, and an end marker.
+    """
+    import binascii
+    import zlib
+
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        body = kind + payload
+        return (struct.pack(">I", len(payload)) + body
+                + struct.pack(">I", binascii.crc32(body) & 0xFFFFFFFF))
+
+    rows = bytearray()
+    for y in range(size):
+        rows.append(0)  # filter type 0: this row stands alone
+        start = y * size * 4
+        for x in range(size):
+            a, r, g, b = pixels[start + x * 4 : start + x * 4 + 4]
+            rows += bytes((r, g, b, a))  # ARGB in, RGBA out
+    header = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(bytes(rows), 9))
+            + chunk(b"IEND", b""))
+
+
+#: What the icon is called once it is in the theme. Two names, because a named
+#: icon cannot change with the state the way a handed-over pixmap can.
+ICON_NAME = "rumble-rank"
+ICON_NAME_RECORDING = "rumble-rank-recording"
+
+
+def icon_name_for(recording: bool) -> str:
+    return ICON_NAME_RECORDING if recording else ICON_NAME
+
+
+def install_icon(root=None, sizes=(22, 32, 48)) -> bool:
+    """Put both icons in the user's theme. False if nothing could be written.
+
+    Some panels read the pixmaps handed over on D-Bus; others ignore them and
+    look up a name in the icon theme. Doing both is the only way to be a tray
+    icon on every desktop rather than most of them.
+
+    The caller must not name an icon this did not write: a panel that cannot
+    find the name shows a gap, and does not go looking for the pixmap it was
+    also given.
+    """
+    from pathlib import Path
+
+    base = Path(root) if root else Path.home() / ".local/share/icons/hicolor"
+    written = 0
+    for size in sizes:
+        for recording in (False, True):
+            target = (base / f"{size}x{size}" / "apps"
+                      / f"{icon_name_for(recording)}.png")
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(png_bytes(draw_icon(size, recording), size))
+                written += 1
+            except OSError:
+                continue
+    return written > 0
+
+
 def icon_pixmaps(recording: bool, sizes=(22, 44)) -> list:
     """The icon at a few sizes, for the panel to choose between."""
     return [(size, size, list(draw_icon(size, recording))) for size in sizes]
@@ -209,6 +277,9 @@ class Tray:
         self.recording = False
         self.line = "Not recording"
         self.failed: str | None = None
+        #: Set once the icons are really in the theme; until then the pixmaps
+        #: are all we can honestly offer.
+        self.named = False
         self._watch: threading.Thread | None = None
         self._stop = threading.Event()
 
@@ -220,9 +291,10 @@ class Tray:
             "Id": Variant("s", "rumble-rank"),
             "Title": Variant("s", "Rumble Rank"),
             "Status": Variant("s", "Active"),
-            # No themed icon exists for this program, and claiming one that is
-            # missing gets a blank space in the panel. The pixels are the icon.
-            "IconName": Variant("s", ""),
+            # Named when the theme really has it, because some panels read
+            # only the name; pixmaps stay for the ones that read only those.
+            # Claiming a name we did not install would get a blank space.
+            "IconName": Variant("s", icon_name_for(self.recording) if self.named else ""),
             "IconPixmap": Variant("a(iiay)", icon_pixmaps(self.recording)),
             "OverlayIconName": Variant("s", ""),
             "AttentionIconName": Variant("s", ""),
@@ -380,6 +452,7 @@ class Tray:
             if not self.connection.name_has_owner(WATCHER):
                 self.failed = "this desktop has no system tray"
                 return False
+            self.named = install_icon()
             self.connection.export(ITEM_PATH, self.handle_item)
             self.connection.export(MENU_PATH, self.handle_menu)
             # A well-known name of our own, which is what the specification
