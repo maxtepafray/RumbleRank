@@ -495,11 +495,22 @@ def history_payload(
     }
 
 
-def history_index(store, *, tracked: str = "", sample_seconds: object = None) -> dict:
-    """Every recording on disk, newest first, for the Recordings tab."""
+def history_index(
+    store, *, tracked: str = "", sample_seconds: object = None, recording: dict | None = None
+) -> dict:
+    """Every recording on disk, newest first, for the Recordings tab.
+
+    `recording` says which of them are being written to right now, which is the
+    difference between a timeline you can read and one you can watch.
+    """
+    live = recording or {}
     streams = []
     for entry in store.streams_detail():
-        entry["tracked"] = bool(tracked) and str(entry.get("video_id")) == str(tracked)
+        key = str(entry.get("video_id"))
+        entry["tracked"] = bool(tracked) and key == str(tracked)
+        entry["recording"] = key in live
+        if key in live and live[key].get("from_channel"):
+            entry["from_channel"] = live[key]["from_channel"]
         streams.append(entry)
     return {
         "tracked": tracked or None,
@@ -751,6 +762,10 @@ class Handler(BaseHTTPRequestHandler):
                 _history,
                 tracked=_tracked_id(),
                 sample_seconds=_sampler.every if _sampler else None,
+                recording={
+                    str(item.get("video_id")): item
+                    for item in (_recorder.recordings() if _recorder else [])
+                },
             ),
         )
 

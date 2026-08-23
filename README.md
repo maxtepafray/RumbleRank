@@ -309,6 +309,13 @@ and `video_id=` (defaults to the tracked stream).
 
 ### Past recordings
 
+Anything being recorded right now — including headlessly, from a watched
+channel — appears in **Recordings** marked `live · recording now`, with its
+current audience. Opening one shows the timeline the server is writing and keeps
+it updating; it does not re-rank the stream, because the server already knows
+where it sits. Opening a live stream that is *not* being recorded still starts a
+rank and picks tracking up.
+
 The **Recordings** tab beside the stream URL lists every stream with a stored
 timeline — newest first, with when it ran, how long for, its peak viewers, its
 best rank and how often it changed category. Pick one and it draws in the same

@@ -1968,11 +1968,16 @@
    * series nobody has added to in a few sample intervals is treated as over,
    * which is wrong for a few minutes after a server restart and right for
    * everything that actually finished. */
-  function seriesIsLive(series, now) {
+  /** Has anything been written to this series lately? */
+  function seriesIsFresh(series, now) {
     if (!series || !series.last_at) return false;
-    if (series.tracked === false) return false;
     const gap = Math.max(5 * (series.sample_seconds || 30), 300);
     return (now || Date.now() / 1000) - series.last_at <= gap;
+  }
+
+  function seriesIsLive(series, now) {
+    if (!series || series.tracked === false) return false;
+    return seriesIsFresh(series, now);
   }
 
   /* The line under the chart heading. Pure so it can be tested without a DOM,
@@ -2991,8 +2996,11 @@
       }
       renderHistory(series);
       /* A finished recording will not change; re-arming would leak a timer per
-       * selection and ask the server the same question forever. */
-      if (followingTracked()) historyTimer = setTimeout(pollHistory, HISTORY_POLL_MS);
+       * selection and ask the server the same question forever. One still
+       * being written to is a different matter. */
+      if (followingTracked() || (historyView && historyView.recording)) {
+        historyTimer = setTimeout(pollHistory, HISTORY_POLL_MS);
+      }
     }
 
     function enabledMetrics() {
@@ -3472,16 +3480,21 @@
         ? when.toLocaleDateString([], { day: "numeric", month: "short" })
         : "unknown date";
       const facts = [
+        /* Being written to right now is the thing worth knowing first. */
+        entry.recording ? "recording now" : null,
+        entry.recording && entry.from_channel
+          ? `from ${String(entry.from_channel).split("/").pop()}`
+          : null,
         `${day} ${when ? clockAt(entry.first_at) : ""}`.trim(),
         entry.duration_seconds ? elapsedLabel(entry.duration_seconds) : null,
         entry.peak_viewers != null ? `peak ${fmt(entry.peak_viewers)}` : null,
         entry.best_rank != null ? `best #${fmt(entry.best_rank)}` : null,
         entry.category_switches ? `${entry.category_switches} switches` : null,
       ].filter(Boolean);
-      return `<li class="${entry.tracked ? "tracked" : ""}">
+      return `<li class="${entry.tracked || entry.recording ? "tracked" : ""}">
         <button type="button" class="recording" data-recording="${escapeHtml(entry.video_id)}">
           <strong>${escapeHtml(recordingLabel(entry))}${
-            entry.tracked ? ' <span class="edition">live</span>' : ""
+            entry.tracked || entry.recording ? ' <span class="edition">live</span>' : ""
           }</strong>
           <span class="recording-facts">${escapeHtml(facts.join(" · "))}</span>
         </button>
@@ -3499,10 +3512,29 @@
       );
       if (!entry) return;
 
-      /* A recording of a stream that is still going is not a past recording —
-       * it is the stream you want to be tracking. Ranking it re-points the
-       * chat watcher and the sampler at it, and the timeline carries straight
-       * on from what is already stored. */
+      /* Already being recorded here: there is nothing to start and nothing to
+       * work out — open the timeline it is writing and keep it updating. A
+       * full rank would take a minute to tell us what the server already
+       * knows. */
+      if (!entry.tracked && entry.recording) {
+        historyView = entry;
+        lastHistory = null;
+        readingHistory = false;
+        pendingHistory = null;
+        if (resultEl) resultEl.hidden = true;
+        rememberHistoryLink(videoId);
+        renderRangeButtons();
+        historyWrap.hidden = false;
+        stopHistoryPolling();
+        pollHistory();
+        historyWrap.scrollIntoView({ behavior: "smooth", block: "start" });
+        return null;
+      }
+
+      /* A recording of a stream that is still going, which nothing here is
+       * recording, is the stream you want to be tracking. Ranking it re-points
+       * the chat watcher and the sampler at it, and the timeline carries
+       * straight on from what is already stored. */
       if (!entry.tracked && maybeStillLive(entry)) {
         const url = recordingUrl(entry);
         let live = null;
@@ -3657,12 +3689,15 @@
         currentPrimarySlug()
       );
       wireHistoryHover(chart, points, startedAt);
-      const live = followingTracked() && seriesIsLive(series);
+      const beingRecorded = !!(historyView && historyView.recording);
+      const live = (followingTracked() || beingRecorded) && seriesIsFresh(series);
       const title = $("historyTitle");
       if (title) {
-        title.textContent = historyView
-          ? `Past recording · ${recordingLabel(historyView)}`
-          : "Over this stream";
+        title.textContent = !historyView
+          ? "Over this stream"
+          : beingRecorded
+            ? `Recording now · ${recordingLabel(historyView)}`
+            : `Past recording · ${recordingLabel(historyView)}`;
       }
       renderExportLinks(series);
       note.textContent = historyCaption(series, {
@@ -4173,6 +4208,7 @@
     primarySlugFromPoints,
     recordingLabel,
     seriesIsLive,
+    seriesIsFresh,
     clockAt,
     categorySwitches,
     wentLiveAt,

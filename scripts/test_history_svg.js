@@ -577,6 +577,12 @@ ok("a caption with no points is empty", historyCaption({ points: [] }, {}) === "
 ok("sampling that stopped means it ended", seriesIsLive(asLive, T + 399 * 30 + 5000) === false);
 ok("...but a fresh sample means it is live", seriesIsLive(asLive, T + 399 * 30 + 20) === true);
 ok("a recording is never live", seriesIsLive(asPast, T + 399 * 30 + 5) === false);
+/* ...but freshness is a separate question, and the one that matters for a
+ * recording the server is writing to right now. */
+ok("a series written to seconds ago is fresh",
+   g.RumbleRank.seriesIsFresh(asPast, T + 399 * 30 + 5) === true);
+ok("...and one abandoned an hour ago is not",
+   g.RumbleRank.seriesIsFresh(asPast, T + 399 * 30 + 3600) === false);
 ok("nothing recorded is not live", seriesIsLive({ points: [] }, T) === false);
 
 ok("the primary slug comes from the points", primarySlugFromPoints(recorded) === "gaming");
