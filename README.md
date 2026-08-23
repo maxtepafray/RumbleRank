@@ -273,6 +273,7 @@ Three toggles under **Scales**:
 | Log rank scale | positions compress as they get worse | every place is the same distance |
 | Anchor #1 at top | the axis always runs from #1 | fits the range the stream occupied |
 | Counts from zero | axes start at 0 | fits the range, so a steady stream still shows shape |
+| Counts on one scale | off: each count keeps its own band | on: viewers, chatters, likes and messages share a ruler, so a chat line sits where it really is against the audience |
 
 Hover for exact values — every drawn metric gets a marker and a row in the
 tooltip, and a sparsely-sampled one says when it was last measured.

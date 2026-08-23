@@ -450,6 +450,61 @@ ok("a second rank line is logarithmic on the shared axis too",
    Math.abs((oDepth(4) - oDepth(2)) - (oDepth(2) - oDepth(1))) < 0.001,
    [oDepth(1), oDepth(2), oDepth(4)]);
 
+// --- counts on one scale ------------------------------------------------------
+// Chatters against viewers, rather than against themselves: a chat line that
+// fills its own band reads like a busy chat when it is thirty people out of two
+// thousand.
+
+const BUSY = [];
+for (let i = 0; i < 20; i++) BUSY.push({ t: T + i * 30, v: 1700 + i * 8, c: 30 + (i % 7), e: 1.9 });
+const ownScales = historyModel(BUSY, ["v", "c"], null, {});
+const sharedScale = historyModel(BUSY, ["v", "c"], null, { sharedCounts: true });
+const depthOf = (m, key, value) =>
+  (m.lines.find((l) => l.meta.key === key).y(value) - m.pad.t) / m.plotH;
+
+ok("apart, chatters fill their own band", depthOf(ownScales, "c", 35) < 0.5,
+   depthOf(ownScales, "c", 35));
+ok("together, chatters sit near the floor", depthOf(sharedScale, "c", 35) > 0.9,
+   depthOf(sharedScale, "c", 35));
+ok("...on the very same scale as viewers",
+   sharedScale.lines[0].y === sharedScale.lines[1].y);
+ok("...reading the same value the same way",
+   sharedScale.lines[0].y(500) === sharedScale.lines[1].y(500));
+ok("the shared axis belongs to neither, so it is uncoloured",
+   sharedScale.axisLabels.filter((l) => l.side === "left").every((l) => l.color === null),
+   sharedScale.axisLabels.filter((l) => l.side === "left"));
+ok("the legend says they share", historySvg(BUSY, null, ["v", "c"], null, { sharedCounts: true })
+   .includes("counts share one scale"));
+
+// A percentage cannot join them: 2% against 1,800 is a line on the axis.
+const withPercent = historyModel(BUSY, ["v", "c", "e"], null, { sharedCounts: true });
+ok("a percentage keeps its own band",
+   withPercent.lines.find((l) => l.meta.key === "e").shared !== true);
+ok("...and its own coloured numbers",
+   withPercent.axisLabels.some((l) => l.color && l.text.includes("%")),
+   withPercent.axisLabels.map((l) => l.text));
+ok("one count alone still gets the full axis",
+   historyModel(BUSY, ["v"], null, { sharedCounts: true }).lines[0].solo === true);
+ok("sharing respects counts-from-zero",
+   historyModel(BUSY, ["v", "c"], null, { sharedCounts: true, zeroBase: true })
+     .axisLabels.some((l) => l.text === "0"));
+// Fitting can only show when the sharing lines are of a similar size: viewers
+// in the thousands beside thirty chatters round down to a floor of zero either
+// way, which is honest rather than broken.
+const CLOSE = [];
+for (let i = 0; i < 10; i++) CLOSE.push({ t: T + i * 30, v: 1700 + i, c: 1500 + i });
+ok("...and fitting when that is off", (() => {
+  const fitted = historyModel(CLOSE, ["v", "c"], null, { sharedCounts: true, zeroBase: false });
+  return !fitted.axisLabels.some((l) => l.text === "0");
+})(), historyModel(CLOSE, ["v", "c"], null, { sharedCounts: true, zeroBase: false })
+  .axisLabels.map((l) => l.text));
+ok("...where it uses the range they actually occupy", (() => {
+  const fitted = historyModel(CLOSE, ["v", "c"], null, { sharedCounts: true, zeroBase: false });
+  const spread = Math.abs(fitted.lines[0].y(1700) - fitted.lines[1].y(1500));
+  return spread > fitted.plotH * 0.5;
+})());
+ok("the toggle is off by default", historyModel(BUSY, ["v", "c"]).lines[0].shared !== true);
+
 // --- counts, from zero or fitted --------------------------------------------
 
 const tight = [{ t: T, v: 1400 }, { t: T + 30, v: 1600 }, { t: T + 60, v: 1800 }];

@@ -1448,7 +1448,14 @@
   /* How the two scales behave. Rank is logarithmic by default: the climb from
    * #3 to #2 is a real change and the drift from #310 to #300 is not, and a
    * linear axis says the opposite. */
-  const HISTORY_SCALE_DEFAULT = { logRank: true, anchorTop: true, zeroBase: true };
+  const HISTORY_SCALE_DEFAULT = {
+    logRank: true,
+    anchorTop: true,
+    zeroBase: true,
+    /* Off by default: a chat line squashed against the floor is the honest
+     * picture but not always the one you want, so it is asked for. */
+    sharedCounts: false,
+  };
   // Closest two axis numbers may sit before one gets moved and tethered.
   const LABEL_MIN_GAP = 12;
   // Room above the plot for the event rail, when there is anything to put in it.
@@ -1457,6 +1464,7 @@
     { key: "logRank", label: "Log rank scale" },
     { key: "anchorTop", label: "Anchor #1 at top" },
     { key: "zeroBase", label: "Counts from zero" },
+    { key: "sharedCounts", label: "Counts on one scale" },
   ];
 
   /* Geometry for the timeline: the scales, the ticks, and the plot box. Shared
@@ -1615,6 +1623,61 @@
             });
           }
         }
+      } else if (scale.sharedCounts && group.filter((l) => !l.meta.percent).length > 1) {
+        /* One ruler for the counts, so chatters can be read against viewers
+         * rather than against themselves. It makes a chat line sit near the
+         * floor, which is the truth: a few dozen people talking out of
+         * thousands watching. A percentage cannot join them — 2% against 1,800
+         * would be a flat line on the axis — so it keeps its own band. */
+        const sharing = group.filter((l) => !l.meta.percent);
+        const apart = group.filter((l) => l.meta.percent);
+        const high = Math.max(...sharing.map((l) => l.high), 1);
+        /* The real floor across the sharing lines — forcing it to zero here
+         * would make "counts from zero" the only behaviour available. */
+        const low = Math.min(...sharing.map((l) => l.low));
+        let scaleFor;
+        let ticks;
+        if (scale.zeroBase) {
+          ticks = axisTicks(high, 4);
+          const top = ticks[ticks.length - 1] || 1;
+          scaleFor = (v) => pad.t + plotH - (v / top) * plotH;
+        } else {
+          const step = niceStep(Math.max(1, high - low) / 3);
+          const floorValue = Math.max(0, Math.floor(low / step) * step);
+          const ceilValue = Math.ceil(high / step) * step;
+          const range = Math.max(step, ceilValue - floorValue);
+          scaleFor = (v) => pad.t + plotH - ((v - floorValue) / range) * plotH;
+          ticks = [];
+          for (let v = floorValue; v <= ceilValue + step / 2; v += step) ticks.push(v);
+        }
+        for (const line of sharing) {
+          line.y = scaleFor;
+          line.solo = false;
+          line.shared = true;
+        }
+        gridTicks = ticks.map((v) => ({ y: scaleFor(v), zero: v === 0 }));
+        for (const tick of ticks) {
+          /* One axis for several series belongs to none of them. */
+          axisLabels.push({ side, y: scaleFor(tick), text: fmt(tick), color: null });
+        }
+        apart.forEach((line) => {
+          line.solo = false;
+          line.y = banded(line);
+          axisLabels.push({
+            side,
+            y: line.y(line.high),
+            text: formatMetric(line.meta, line.high),
+            color: line.meta.color,
+          });
+          if (line.high !== line.low) {
+            axisLabels.push({
+              side,
+              y: line.y(line.low),
+              text: formatMetric(line.meta, line.low),
+              color: line.meta.color,
+            });
+          }
+        });
       } else {
         /* Each label starts at the height it describes; the declutter pass
          * below moves the ones that would overlap and tethers them back. */
@@ -1849,7 +1912,11 @@
               ? `${line.meta.label} · ${line.pts[line.pts.length - 1].note}`
               : line.meta.label
           )}${
-            line.shared ? " (right)" : line.solo ? " (left)" : ""
+            /* Which axis to read it against — whichever side it is actually on,
+             * now that counts can share one too. */
+            line.shared || line.solo
+              ? ` (${line.side}${line.meta.invert ? ", #1 at top" : ""})`
+              : ""
           }</span>`
       )
       .join("");
@@ -1861,7 +1928,9 @@
     <p class="hlegend">${legend}${
       m.lines.some((l) => !l.solo && !l.shared)
         ? '<span class="hkey hnote">sharing the left — each line keeps its own scale</span>'
-        : ""
+        : m.lines.filter((l) => l.side === "left" && l.shared).length > 1
+          ? '<span class="hkey hnote">counts share one scale</span>'
+          : ""
     }</p>`;
   }
 
