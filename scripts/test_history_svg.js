@@ -619,4 +619,26 @@ const daySvg = historySvg(day, T, ["v", "r"]);
 ok("a 24h series renders", daySvg.includes("hs-line") && !/NaN/.test(daySvg));
 ok("...without a caterpillar of dots", !daySvg.includes("hs-dot"));
 
+// Nobody chatting is a fact, not a missing value: it belongs on the floor.
+// Drawn across the middle it reads as an ordinary amount of chat.
+const silent = historyModel(
+  [{ t: T, v: 60, c: 0, m: 0, e: 0 }, { t: T + 30, v: 61, c: 0, m: 0, e: 0 }],
+  ["v", "c", "m", "e"],
+);
+const floorY = silent.pad.t + silent.plotH * 0.92;
+for (const key of ["c", "m", "e"]) {
+  const line = silent.lines.find((l) => l.meta.key === key);
+  ok(`${key} at zero throughout sits on the floor`, Math.abs(line.y(0) - floorY) < 0.5,
+     [line.y(0), floorY]);
+}
+// A flat line anywhere else still gets the middle: 174 likes is not the most
+// or the fewest likes possible, and we have nothing to say where it sits.
+const steady = historyModel([{ t: T, v: 60, l: 174 }, { t: T + 30, v: 61, l: 174 }], ["v", "l"]);
+const likes = steady.lines.find((l) => l.meta.key === "l");
+ok("a flat non-zero series is still centred",
+   Math.abs(likes.y(174) - (steady.pad.t + steady.plotH / 2)) < 0.5, likes.y(174));
+// Chat that starts silent and picks up is a range like any other.
+const woke = historyModel([{ t: T, c: 0 }, { t: T + 30, c: 12 }], ["c"]);
+ok("silence that ends is scaled normally", woke.lines[0].y(0) > woke.lines[0].y(12));
+
 process.exit(fails ? 1 : 0);

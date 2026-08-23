@@ -1529,16 +1529,16 @@
     const axisLabels = [];
     let gridTicks = null;
 
-    /* Its own range across the middle of the box. A series that never moved is
-     * centred rather than pinned to an edge, where it would read as the best
-     * or worst it could possibly be. */
     /* A count sharing the left side: its own range across the middle of the
      * box. A series that never moved is centred rather than pinned to an edge,
-     * where it would read as the most or least it could possibly be. */
+     * where it would read as the most or least it could possibly be — except
+     * at zero, which is not an unknown position but the floor. Nobody chatting
+     * is a fact, and a flat line across the middle says the opposite of it. */
     function banded(line) {
       const range = line.high - line.low;
+      const flatAtZero = range <= 1e-9 && line.high <= 1e-9;
       return (value) => {
-        const share = range > 1e-9 ? (value - line.low) / range : 0.5;
+        const share = flatAtZero ? 0 : range > 1e-9 ? (value - line.low) / range : 0.5;
         return pad.t + plotH * 0.08 + (1 - share) * plotH * 0.84;
       };
     }
