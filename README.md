@@ -240,10 +240,13 @@ point can be read as a wall-clock time *and* as a position in the run. The chart
 labels its time axis both ways, and the tooltip says "6:22:30 PM · 2h 15m in".
 
 **Metrics ▾** picks what the chart draws — watching, global rank, chatters,
-engagement, messages per minute, likes, the broad category's rank, and **one
-game-rank line** that follows whatever is being played rather than starting a
-new stub every time the stream swaps games (the switch markers say where it
-changed, and the tooltip names the game). Only
+engagement, messages per minute, likes, the broad category's rank (Gaming), and
+**one Subcategory rank line**. Rumble files a genre (*Role Playing Games*) and an
+individual game (*Sea of Stars*) at the same level and streams swap between them
+mid-run, so that line follows whatever the stream is filed under at each moment
+rather than starting a new stub each time. The switch markers say where it
+changed, the legend and tooltip name it, and each genre or game is still offered
+as its own line underneath for anyone who wants one on its own. Only
 metrics the timeline actually carries are offered, and the choice is remembered.
 Metrics of a kind share a side. Ranks read down the right against **one shared
 logarithmic scale anchored at #1**, so they can be compared with each other and

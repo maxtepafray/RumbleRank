@@ -1140,10 +1140,11 @@
   const CATEGORY_COLORS = ["#ff5d6e", "#a6da95", "#91d7e3", "#f5bde6"];
   const HISTORY_DEFAULT = ["v", "r"];
 
-  /* A stream carries a broad category and, for gaming, whatever it is playing
-   * right now. Splitting the second one into a line per game gave a chart full
-   * of stubs, so it becomes one line — the rank in whichever game is on at that
-   * moment — and the switch markers explain the jumps.
+  /* A stream carries a broad category (Gaming) and one subcategory. Rumble files
+   * both a genre — Role Playing Games — and an individual game — Sea of Stars —
+   * at that same level, and swaps between them mid-stream, so the subcategory is
+   * one line: the rank in whatever it is filed under at that moment. The switch
+   * markers say when it changed and the tooltip names it.
    *
    * Which slug is which comes from the snapshot (`cp`); histories recorded
    * before that fall back to the stream's current primary, then to whichever
@@ -1167,7 +1168,7 @@
       return null;
     }
 
-    function gameOf(point) {
+    function subOf(point) {
       const cats = point.cr;
       if (!cats) return null;
       const primary = primaryOf(point);
@@ -1175,9 +1176,20 @@
       return rest.length ? rest[0] : null;
     }
 
+    /* Every subcategory the stream passed through, oldest first. */
+    function subSlugs() {
+      const out = [];
+      for (const point of points || []) {
+        const slug = subOf(point);
+        if (slug && out.indexOf(slug) < 0) out.push(slug);
+      }
+      return out;
+    }
+
     return {
       primaryOf,
-      gameOf,
+      subOf,
+      subSlugs,
       /* The broad category's own name, for labelling its line. */
       primaryLabel() {
         for (const point of points || []) {
@@ -1186,12 +1198,13 @@
         }
         return "Category";
       },
-      gameLabel(point) {
-        const slug = gameOf(point);
+      subLabel(point) {
+        const slug = subOf(point);
         return slug ? prettyCategory(slug, categoryLabels) : null;
       },
+      name: (slug) => prettyCategory(slug, categoryLabels),
       hasPrimary: (points || []).some((p) => primaryOf(p)),
-      hasGame: (points || []).some((p) => gameOf(p)),
+      hasSub: (points || []).some((p) => subOf(p)),
     };
   }
 
@@ -1212,9 +1225,9 @@
   }
 
   function metricValue(point, key, context) {
-    if (key === "cr:primary" || key === "cr:game") {
+    if (key === "cr:primary" || key === "cr:sub") {
       if (!point.cr || !context) return undefined;
-      const slug = key === "cr:primary" ? context.primaryOf(point) : context.gameOf(point);
+      const slug = key === "cr:primary" ? context.primaryOf(point) : context.subOf(point);
       return slug ? point.cr[slug] : undefined;
     }
     if (key.indexOf("cr:") === 0) {
@@ -1246,12 +1259,23 @@
         invert: true,
       });
     }
-    if (ctx.hasGame) {
+    if (ctx.hasSub) {
       out.push({
-        key: "cr:game",
-        label: "Game rank",
+        key: "cr:sub",
+        label: "Subcategory rank",
         color: CATEGORY_COLORS[1],
         invert: true,
+      });
+      /* The individual genres and games are still offered underneath, for
+       * anyone who wants one of them on its own. */
+      ctx.subSlugs().forEach((slug, i) => {
+        out.push({
+          key: `cr:${slug}`,
+          label: `${ctx.name(slug)} rank`,
+          color: CATEGORY_COLORS[(i + 2) % CATEGORY_COLORS.length],
+          invert: true,
+          detail: true,
+        });
       });
     }
     return out;
@@ -1378,7 +1402,7 @@
         if (value == null) continue;
         /* The game line spans many games, so each reading remembers which one —
          * the tooltip needs it even when the cursor lands between ranks. */
-        const note = meta.key === "cr:game" ? context.gameLabel(point) : null;
+        const note = meta.key === "cr:sub" ? context.subLabel(point) : null;
         pts.push(note ? { t: point.t, value, note } : { t: point.t, value });
       }
       const values = pts.map((p) => p.value);
@@ -1715,7 +1739,11 @@
     const legend = m.lines
       .map(
         (line) =>
-          `<span class="hkey"><span class="key" style="background:${line.meta.color}"></span>${escapeHtml(line.meta.label)}${
+          `<span class="hkey"><span class="key" style="background:${line.meta.color}"></span>${escapeHtml(
+            line.meta.key === "cr:sub" && line.pts.length && line.pts[line.pts.length - 1].note
+              ? `${line.meta.label} · ${line.pts[line.pts.length - 1].note}`
+              : line.meta.label
+          )}${
             line.shared ? " (right)" : line.solo ? " (left)" : ""
           }</span>`
       )
@@ -2928,7 +2956,7 @@
         if (here != null) {
           /* The game line is one line across many games, so say which. */
           const named =
-            line.meta.key === "cr:game" ? model.context.gameLabel(point) : null;
+            line.meta.key === "cr:sub" ? model.context.subLabel(point) : null;
           const of = line.meta.key === "r" && point.n ? ` of ${fmt(point.n)}` : "";
           rows.push([
             line.meta.label,

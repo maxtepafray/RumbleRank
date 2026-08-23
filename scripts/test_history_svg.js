@@ -174,33 +174,51 @@ const played = [
   { t: T + 180, cr: { gaming: 3, "atelier-ryza": 2 }, cp: "gaming" },
 ];
 const merged = availableMetrics(played, GAMES).map((m) => `${m.key}:${m.label}`);
-ok("games merge into one metric, not one per game",
-   merged.join(",") === "cr:primary:Gaming rank,cr:game:Game rank", merged);
+ok("subcategories merge into one line",
+   merged[0] === "cr:primary:Gaming rank" && merged[1] === "cr:sub:Subcategory rank", merged);
+ok("...with the individual ones still offered underneath",
+   merged.slice(2).join(",") === "cr:sea-of-stars:Sea of Stars rank,cr:atelier-ryza:Atelier Ryza rank",
+   merged.slice(2));
+ok("the individual lines are marked as detail",
+   availableMetrics(played, GAMES).slice(2).every((m) => m.detail === true));
 
-const gameLine = historyModel(played, ["cr:game"], GAMES).lines[0];
-ok("the game line runs across both games", gameLine.pts.map((p) => p.value).join(",") === "2,1,3,2",
+// Rumble files a genre and a game at the same level and swaps between them.
+const mixedLevels = [
+  { t: T, cr: { gaming: 6, "role-playing-games": 3 }, cp: "gaming" },
+  { t: T + 60, cr: { gaming: 5, "sea-of-stars": 1 }, cp: "gaming" },
+];
+const levelLine = historyModel(mixedLevels, ["cr:sub"], { gaming: "Gaming" }).lines[0];
+ok("a genre in the subcategory slot is kept, not dropped",
+   levelLine.pts.map((p) => p.value).join(",") === "3,1", levelLine.pts);
+ok("...and named for what it is",
+   levelLine.pts.map((p) => p.note).join(",") === "Role Playing Games,Sea of Stars", levelLine.pts);
+ok("the legend says what the line currently measures",
+   historySvg(mixedLevels, null, ["cr:sub"], { gaming: "Gaming" }).includes("Subcategory rank · Sea of Stars"));
+
+const gameLine = historyModel(played, ["cr:sub"], GAMES).lines[0];
+ok("the subcategory line runs across both games", gameLine.pts.map((p) => p.value).join(",") === "2,1,3,2",
    gameLine.pts.map((p) => p.value));
 ok("the broad category keeps its own line",
    historyModel(played, ["cr:primary"], GAMES).lines[0].pts.map((p) => p.value).join(",") === "5,4,4,3");
 
 const ctx = g.RumbleRank.categoryContext(played, GAMES);
-ok("the game is named per point", ctx.gameLabel(played[0]) === "Sea of Stars" && ctx.gameLabel(played[3]) === "Atelier Ryza");
+ok("the subcategory is named per point", ctx.subLabel(played[0]) === "Sea of Stars" && ctx.subLabel(played[3]) === "Atelier Ryza");
 ok("a title keeps its small words down",
    g.RumbleRank.categoryContext([{ cr: { gaming: 1, "the-legend-of-zelda": 2 }, cp: "gaming" }], {})
-     .gameLabel({ cr: { gaming: 1, "the-legend-of-zelda": 2 }, cp: "gaming" }) === "The Legend of Zelda");
-ok("each game reading remembers its game",
-   historyModel(played, ["cr:game"], GAMES).lines[0].pts.map((p) => p.note).join(",") ===
+     .subLabel({ cr: { gaming: 1, "the-legend-of-zelda": 2 }, cp: "gaming" }) === "The Legend of Zelda");
+ok("each reading remembers its subcategory",
+   historyModel(played, ["cr:sub"], GAMES).lines[0].pts.map((p) => p.note).join(",") ===
      "Sea of Stars,Sea of Stars,Atelier Ryza,Atelier Ryza",
-   historyModel(played, ["cr:game"], GAMES).lines[0].pts.map((p) => p.note));
+   historyModel(played, ["cr:sub"], GAMES).lines[0].pts.map((p) => p.note));
 
 // Histories recorded before cp existed still have to split correctly.
 const legacy = played.map((p) => ({ t: p.t, cr: p.cr }));
 const legacyCtx = g.RumbleRank.categoryContext(legacy, GAMES, "gaming");
 ok("the stream's current primary rescues an old history",
-   legacyCtx.primaryOf(legacy[2]) === "gaming" && legacyCtx.gameOf(legacy[2]) === "atelier-ryza");
+   legacyCtx.primaryOf(legacy[2]) === "gaming" && legacyCtx.subOf(legacy[2]) === "atelier-ryza");
 const blindCtx = g.RumbleRank.categoryContext(legacy, GAMES);
 ok("failing that, the slug present throughout is the category",
-   blindCtx.primaryOf(legacy[2]) === "gaming" && blindCtx.gameOf(legacy[2]) === "atelier-ryza");
+   blindCtx.primaryOf(legacy[2]) === "gaming" && blindCtx.subOf(legacy[2]) === "atelier-ryza");
 
 ok("a selection naming metrics that no longer exist falls back",
    historyModel(played, ["cr:sea-of-stars", "cr:atelier-ryza"], GAMES).lines.length > 0,
