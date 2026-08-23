@@ -313,8 +313,14 @@ Anything being recorded right now — including headlessly, from a watched
 channel — appears in **Recordings** marked `live · recording now`, with its
 current audience. Opening one shows the timeline the server is writing and keeps
 it updating; it does not re-rank the stream, because the server already knows
-where it sits. Opening a live stream that is *not* being recorded still starts a
-rank and picks tracking up.
+where it sits.
+
+**Rank it now** on that timeline gets the whole page for it — hero, score
+blocks, leaderboard, viewer and like mix, chat activity — because none of that
+is in a recording: the server stores where a stream sits, not the field around
+it, and only a catalog walk can produce that. Opening a live stream that
+nothing here is recording ranks it the same way, since that is the only way to
+learn where it sits at all.
 
 The **Recordings** tab beside the stream URL lists every stream with a stored
 timeline — newest first, with when it ran, how long for, its peak viewers, its

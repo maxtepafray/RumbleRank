@@ -2328,8 +2328,11 @@
         </section>
         <section class="history" data-rr="historyWrap" hidden>
           <div class="charts-head">
-            <h3 data-rr="historyTitle">Over this stream</h3>
-            <p data-rr="historyNote"></p>
+            <div>
+              <h3 data-rr="historyTitle">Over this stream</h3>
+              <p data-rr="historyNote"></p>
+            </div>
+            <button type="button" class="text-btn" data-rr="historyRank" hidden>Rank it now</button>
           </div>
           <div class="history-controls">
             <div class="history-ranges" data-rr="historyRange"></div>
@@ -3506,6 +3509,29 @@
       </li>`;
     }
 
+    /* The full page — hero, scores, leaderboard, viewer mix, chat — needs a
+     * rank, because none of that is in a recording: the server stores where a
+     * stream sits, not the field around it. So this is the one thing that
+     * still costs a catalog walk, and it is asked for rather than assumed. */
+    async function rankThisStream(entry) {
+      const url = recordingUrl(entry);
+      if (!url) return false;
+      historyView = null;
+      rememberHistoryLink(null);
+      setMode("rank");
+      if (urlInput) urlInput.value = url;
+      /* runRank clears the status line as it starts, so say why only once it
+       * has, and let the result speak for itself when it lands. */
+      const pending = runRank(url, "full");
+      showStatus(
+        `Ranking ${recordingLabel(entry)} — walking the live catalog for the full picture.`,
+        "note"
+      );
+      await pending;
+      if (lastPayload) showStatus("");
+      return true;
+    }
+
     async function openRecording(videoId) {
       const entry = ((recordings && recordings.streams) || []).find(
         (row) => String(row.video_id) === String(videoId)
@@ -3544,20 +3570,7 @@
           live = null;
         }
         if (live && live.is_live && url) {
-          historyView = null;
-          rememberHistoryLink(null);
-          setMode("rank");
-          if (urlInput) urlInput.value = url;
-          /* runRank clears the status line as it starts, so say why we are
-           * ranking only once it has — and let the result speak for itself
-           * when it lands. */
-          const pending = runRank(url, "full");
-          showStatus(
-            `${recordingLabel(entry)} is still live — ranking it to pick tracking back up.`,
-            "note"
-          );
-          await pending;
-          if (lastPayload) showStatus("");
+          await rankThisStream(entry);
           return null;
         }
       }
@@ -3700,6 +3713,18 @@
             : `Past recording · ${recordingLabel(historyView)}`;
       }
       renderExportLinks(series);
+      const rankBtn = $("historyRank");
+      if (rankBtn) {
+        /* Only worth offering for a stream that is still going: ranking asks
+         * Rumble where it sits among what is live now. */
+        const canRank =
+          isFull() &&
+          historyView &&
+          recordingUrl(historyView) &&
+          (beingRecorded || seriesIsFresh(series) || maybeStillLive(historyView));
+        rankBtn.hidden = !canRank;
+        rankBtn.textContent = beingRecorded ? "Rank it now" : "Rank it";
+      }
       note.textContent = historyCaption(series, {
         categoryLabels: categoryLabels(),
         live,
@@ -4030,6 +4055,12 @@
       autoEvery.addEventListener("change", () => {
         storageSet("rr-auto-ms", autoEvery.value);
         if (autoBox && autoBox.checked) scheduleAuto();
+      });
+    }
+    const rankButton = $("historyRank");
+    if (rankButton) {
+      rankButton.addEventListener("click", () => {
+        if (historyView) rankThisStream(historyView);
       });
     }
     const channelForm = $("channelForm");

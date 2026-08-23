@@ -381,6 +381,14 @@ button.ghost:hover:not(:disabled) {
   margin: 22px 0 0;
 }
 
+/* Heading on the left, whatever action the panel offers on the right. */
+.charts-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
 .charts-head h3 {
   margin: 0 0 4px;
   font-size: 18px;
@@ -732,6 +740,9 @@ footer code { color: var(--ink); }
 }
 
 .chat-head h3 { margin: 0; font-size: 18px; }
+
+/* The head can hold an action beside its heading. */
+.charts-head > div { min-width: 0; }
 
 .chat-head p {
   margin: 0;
