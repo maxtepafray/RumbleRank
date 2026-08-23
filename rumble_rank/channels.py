@@ -65,12 +65,14 @@ class Channels:
         self.path = Path(path) if path else None
         self._lock = threading.Lock()
         self._items: dict[str, dict] = {}
+        self._mtime: float | None = None
         self._load()
 
     def _load(self) -> None:
         if not self.path or not self.path.exists():
             return
         try:
+            self._mtime = self.path.stat().st_mtime
             loaded = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return
@@ -79,6 +81,34 @@ class Channels:
                 continue
             item_key = key(item.get("url"))
             if item_key:
+                self._items[item_key] = {**item, "url": normalise(item.get("url"))}
+
+    def _refresh(self) -> None:
+        """Take in anything added to the file since we last looked.
+
+        The whole list is rewritten on every change, so without this a second
+        instance — or a hand edit, or a merge — would be silently thrown away
+        by the next save. What is held in memory still wins for a channel that
+        appears in both, since it is the more recently touched.
+        """
+        if not self.path:
+            return
+        try:
+            mtime = self.path.stat().st_mtime
+        except OSError:
+            return
+        if self._mtime is not None and mtime <= self._mtime:
+            return
+        try:
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        self._mtime = mtime
+        for item in loaded if isinstance(loaded, list) else []:
+            if not isinstance(item, dict):
+                continue
+            item_key = key(item.get("url"))
+            if item_key and item_key not in self._items:
                 self._items[item_key] = {**item, "url": normalise(item.get("url"))}
 
     def _save(self) -> None:
@@ -92,6 +122,7 @@ class Channels:
                 encoding="utf-8",
             )
             tmp.replace(self.path)
+            self._mtime = self.path.stat().st_mtime
         except OSError:
             pass
 
@@ -100,6 +131,7 @@ class Channels:
         if not item_key:
             return None
         with self._lock:
+            self._refresh()
             if item_key not in self._items and len(self._items) >= MAX_CHANNELS:
                 return None
             entry = self._items.get(item_key) or {
@@ -115,6 +147,7 @@ class Channels:
     def remove(self, url: object) -> bool:
         item_key = key(url)
         with self._lock:
+            self._refresh()
             if not item_key or item_key not in self._items:
                 return False
             del self._items[item_key]
@@ -123,12 +156,14 @@ class Channels:
 
     def all(self) -> list[dict]:
         with self._lock:
+            self._refresh()
             return [dict(item) for item in self._items.values()]
 
     def seen(self, url: object, video_id: object, title: object = None, name: object = None) -> None:
         """Note that this channel was live, and with what."""
         item_key = key(url)
         with self._lock:
+            self._refresh()
             entry = self._items.get(item_key)
             if not entry:
                 return

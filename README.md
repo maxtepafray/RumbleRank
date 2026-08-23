@@ -422,6 +422,12 @@ python3 -m rumble_rank --watch https://rumble.com/c/SomeChannel
 curl -s http://127.0.0.1:8765/api/channels
 ```
 
+The list lives in `channels.json` beside your recordings, so it survives
+restarts — and it belongs to that data directory, so pointing `--history-dir`
+somewhere else gives you a different list, not a lost one. It is re-read before
+every change, so a second instance sharing the directory, or an edit made by
+hand, is merged rather than overwritten.
+
 Each channel is asked directly — one small request to its live tab — rather than
 waiting for a stream to turn up in a catalog walk. That is cheaper than walking
 the catalog, and it sees something the catalog cannot: **a stream that has not

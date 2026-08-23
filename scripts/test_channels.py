@@ -106,6 +106,38 @@ ok("...and when", entry.get("last_live_at") is not None)
 again.seen("https://rumble.com/c/nobody", 9)
 ok("a channel nobody watches is not added by being seen", len(again.all()) == 1)
 
+
+# --- two hands on the same list ---------------------------------------------
+# The whole file is rewritten on every change, so a list held in memory must
+# take in what else has been written or it silently throws it away — a second
+# instance sharing a data directory, or an edit made by hand.
+
+shared_path = TMP / "shared.json"
+first = Channels(shared_path)
+first.add("https://rumble.com/c/One", name="One")
+second = Channels(shared_path)
+second.add("https://rumble.com/c/Two", name="Two")
+ok("a second reader sees the first's channel",
+   sorted(c["url"].split("/")[-1] for c in second.all()) == ["One", "Two"], second.all())
+first.add("https://rumble.com/c/Three", name="Three")
+ok("...and the first does not clobber the second",
+   sorted(c["url"].split("/")[-1] for c in Channels(shared_path).all()) == ["One", "Three", "Two"],
+   Channels(shared_path).all())
+ok("...nor does simply listing lose anything",
+   sorted(c["url"].split("/")[-1] for c in first.all()) == ["One", "Three", "Two"], first.all())
+
+# An edit made underneath a running instance survives its next write.
+import json as _json
+current = _json.loads(shared_path.read_text())
+current.append({"url": "https://rumble.com/c/ByHand", "name": "ByHand"})
+shared_path.write_text(_json.dumps(current))
+first.add("https://rumble.com/c/Four", name="Four")
+ok("a hand-edited entry is kept",
+   any(c["url"].endswith("ByHand") for c in Channels(shared_path).all()),
+   Channels(shared_path).all())
+ok("removing still removes", first.remove("https://rumble.com/c/One") and
+   not any(c["url"].endswith("/One") for c in Channels(shared_path).all()))
+
 print()
 print("FAILED" if FAILURES else "all passed")
 sys.exit(1 if FAILURES else 0)
