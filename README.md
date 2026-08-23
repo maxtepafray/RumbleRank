@@ -157,6 +157,8 @@ The app serves a read-only API on the same port — useful for OBS overlays, bot
 | `GET` | `/api/chat` | Live chat activity for the tracked stream. |
 | `GET` | `/api/history` | Viewers, rank and chat over time for one stream. |
 | `GET` | `/api/histories` | Every stream with a stored timeline, each summarised. |
+| `GET` | `/api/recording` | What is being recorded with no browser open. |
+| `POST` | `/api/record` | Start recording a stream by URL. Localhost only. |
 | `GET` | `/api/history/export` | One timeline as CSV, JSON or JSONL. |
 | `GET` | `/api/stream` | SSE: one `event: rank` JSON object per ingest. |
 | `POST` | `/api/ingest` | Ranker only, localhost only. |
@@ -350,6 +352,45 @@ lines verbatim). Exports are not thinned unless you ask with `points=`. The CSV
 carries `t,iso,elapsed_seconds`, then the metrics, then one `rank:<slug>` column
 per category the stream was in — a sparse column per game rather than a guess at
 which category was the "real" one.
+
+### Headless recording
+
+Recording does not need a browser. Rank used to: walking the live catalog was
+something only the page could do, so a timeline recorded overnight had a viewer
+line and a rank that stopped when the tab closed. Full now walks the catalog
+itself, so a stretch recorded with nothing open looks the same as a watched one.
+
+```bash
+python3 -m rumble_rank --record https://rumble.com/v7ein4w-…html
+curl -s http://127.0.0.1:8765/api/recording
+```
+
+- **It stops when the stream does.** Every cycle asks whether the stream is still
+  live and retires the recording when it is not, instead of asking about a dead
+  stream every thirty seconds forever. A stream that simply stops answering is
+  given half an hour before being given up on — silence is not the same as over.
+- **It resumes on startup.** A reboot or an update picks the newest recording
+  back up if that stream is still live, so a 24/7 channel keeps one timeline.
+- **Rank costs a catalog walk**, so it runs on its own slower cadence —
+  `--rank-every` seconds, five minutes by default, against the 30-second viewer
+  sampling. `--no-headless` turns the whole thing off and leaves ranking to the
+  browser.
+
+The parsing this needs now exists twice: in `web/app.js` for the page and in
+`rumble_rank/catalog.py` for the server. That is the price of recording with
+nothing open, and `scripts/test_catalog.py` runs both over the same saved pages
+so they cannot quietly disagree.
+
+### Which browser it says it is
+
+The requests Full makes on your behalf should look like the browser you use, not
+like a user agent frozen at whatever Chrome was current when this was written.
+The first time you load the UI, the server keeps that browser's `User-Agent` and
+`Accept-Language` (in `agent.json`, beside your recordings) and uses them for
+everything it fetches from Rumble afterwards, including with nothing open.
+
+Only real page loads count — the API is full of `curl`, and a shell session
+should not have the server introducing itself to Rumble as curl.
 
 ### Run it as a background service
 

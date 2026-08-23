@@ -23,6 +23,8 @@ import urllib.request
 from collections import deque
 from datetime import datetime, timezone
 
+from rumble_rank import agent
+
 #: Every stream page seen so far points at web7; parsed from the page anyway.
 DEFAULT_CHAT_API = "https://web7.rumble.com/chat/api"
 #: "Active" means: posted at least once this many seconds ago or less.
@@ -36,10 +38,6 @@ READ_TIMEOUT = 90
 RECONNECT_MIN = 2.0
 RECONNECT_MAX = 60.0
 
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-)
 _SSL = ssl.create_default_context()
 
 
@@ -68,11 +66,7 @@ def _iso(epoch: float | None) -> str | None:
 def _open_stream(url: str):
     req = urllib.request.Request(
         url,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "text/event-stream",
-            "Cache-Control": "no-cache",
-        },
+        headers={**agent.headers("text/event-stream"), "Cache-Control": "no-cache"},
     )
     return urllib.request.urlopen(req, timeout=READ_TIMEOUT, context=_SSL)
 

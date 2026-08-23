@@ -13,6 +13,8 @@ snapshots for GET /api/latest and GET /api/stream.
   GET  /api/chat        live chat activity for the tracked stream
   GET  /api/history     viewers, rank and chat over time for one stream
   GET  /api/histories   every stream with a stored timeline
+  GET  /api/recording   what is being recorded headlessly
+  POST /api/record      start recording a stream by URL
   GET  /api/history/export  one timeline as csv, json or jsonl
   GET  /api/stream      SSE
   POST /api/ingest
@@ -36,10 +38,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from rumble_rank import APP_NAME, __version__
+from rumble_rank import APP_NAME, __version__, agent
 from rumble_rank._version import version_info
 from rumble_rank.chat import ChatWatcher
+from rumble_rank import catalog
 from rumble_rank.history import HistoryStore, Sampler
+from rumble_rank.recorder import RANK_EVERY, Recorder
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -57,10 +61,6 @@ STATIC_NAMES = {
 }
 #: Anything under these prefixes is served straight from WEB_ROOT.
 STATIC_DIRS = ("icons/",)
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-)
 _SSL = ssl.create_default_context()
 
 _lock = threading.Lock()
@@ -76,31 +76,125 @@ _chat: ChatWatcher | None = None
 #: embedders can point them somewhere else, or switch them off entirely.
 _history: HistoryStore | None = None
 _sampler: Sampler | None = None
+_recorder: Recorder | None = None
 
 
 def history_store() -> HistoryStore | None:
     return _history
 
 
-def start_history(directory=None, *, persist: bool = True, every: int = None) -> HistoryStore:
+def start_history(
+    directory=None,
+    *,
+    persist: bool = True,
+    every: int = None,
+    headless: bool = True,
+    rank_every: int = RANK_EVERY,
+) -> HistoryStore:
     """Create the store and start the sampler. Idempotent."""
-    global _history, _sampler
+    global _history, _sampler, _recorder
     if _history is None:
         _history = HistoryStore(directory, persist=persist)
+        # Beside the recordings, not among them: it describes this machine.
+        agent.load(_history.dir.parent / "agent.json" if persist else None)
     if _sampler is None:
         kwargs = {"chat_stats": lambda: _chat_stats(_latest_viewers())}
         if every:
             kwargs["every"] = every
         _sampler = Sampler(_history, **kwargs)
         _sampler.start()
+    if headless and _recorder is None:
+        _recorder = Recorder(_history, every=rank_every, sampler=_sampler)
+        _recorder.start()
     return _history
 
 
 def stop_history() -> None:
-    global _sampler
+    global _sampler, _recorder
+    if _recorder is not None:
+        _recorder.stop()
+        _recorder = None
     if _sampler is not None:
         _sampler.stop()
         _sampler = None
+
+
+def record_stream(url_or_id: str) -> dict:
+    """Start recording a stream from its URL — no browser involved.
+
+    Reads the stream page for the identity and categories the recorder needs,
+    which is the same page the front end reads when you paste a URL.
+    """
+    if _history is None or _recorder is None:
+        return {"ok": False, "error": "recording is off"}
+    target = str(url_or_id or "").strip()
+    if not target:
+        return {"ok": False, "error": "give a rumble.com stream URL"}
+    if target.isdigit():
+        url = None
+        video_id = int(target)
+        page = {}
+    else:
+        url = target if target.startswith("http") else catalog.absolute_url(target)
+        if not _allowed_rumble(url):
+            return {"ok": False, "error": "url must be https://rumble.com/…"}
+        status, html = catalog.fetch_text(url)
+        if status != 200 or not html:
+            return {"ok": False, "error": f"could not read that page (HTTP {status})"}
+        page = catalog.parse_stream_page(html, url)
+        video_id = page.get("video_id")
+        if not video_id:
+            return {"ok": False, "error": "that page has no livestream on it"}
+    live = catalog.watching_now(video_id)
+    if not live:
+        return {"ok": False, "error": "the watching-now service would not answer"}
+    if not live["is_live"]:
+        return {"ok": False, "error": "that stream is not live"}
+    stream = {
+        "video_id": video_id,
+        "url": page.get("url") or url,
+        "slug": page.get("slug"),
+        "title": page.get("title"),
+        "channel": page.get("channel_name"),
+        "primary_category_slug": page.get("primary_category_slug"),
+        "secondary_category_slug": page.get("secondary_category_slug"),
+    }
+    _recorder.track(stream, rank_now=True)
+    if page.get("chat_id"):
+        _track_chat({"stream": {"chat_id": page["chat_id"], "chat_api": page.get("chat_api")}})
+    return {"ok": True, "recording": _recorder.status(), "viewers": live["viewers"]}
+
+
+def resume_recording() -> dict | None:
+    """On startup, pick the newest recording back up if its stream is still live.
+
+    A reboot or an update should not leave a hole in a 24/7 channel's timeline,
+    and the machine may have no browser open at all.
+    """
+    if _history is None or _recorder is None:
+        return None
+    for entry in _history.streams_detail()[:5]:
+        url = entry.get("url")
+        if not url or entry.get("ended_at"):
+            continue
+        # Only something recorded recently is worth a request.
+        if not entry.get("last_at") or time.time() - entry["last_at"] > 6 * 3600:
+            continue
+        live = catalog.watching_now(entry["video_id"])
+        if not live or not live["is_live"]:
+            continue
+        _recorder.track(
+            {
+                "video_id": int(entry["video_id"]),
+                "url": url,
+                "slug": entry.get("slug"),
+                "title": entry.get("title"),
+                "channel": entry.get("channel"),
+            },
+            rank_now=True,
+        )
+        return _recorder.status()
+    return None
 
 
 def _latest_viewers() -> object:
@@ -236,14 +330,7 @@ def _allowed_rumble(url: str) -> bool:
 
 
 def _proxy_fetch(url: str) -> tuple[int, str, bytes, str]:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-        },
-    )
+    req = urllib.request.Request(url, headers=agent.headers())
     try:
         with urllib.request.urlopen(req, timeout=25, context=_SSL) as resp:
             return resp.status, resp.geturl(), resp.read(), resp.headers.get_content_type()
@@ -542,6 +629,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._history(parsed)
         if path == "/api/histories":
             return self._histories(parsed)
+        if path == "/api/recording":
+            if _recorder is None:
+                return self._json(404, {"error": "recording is off"})
+            return self._json(200, _recorder.status())
         if path == "/api/history/export":
             return self._export(parsed)
         if path == "/api/stream":
@@ -628,6 +719,14 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, body, ctype, {"Content-Disposition": f'attachment; filename="{name}"'})
 
     def _static(self, name: str) -> None:
+        """Serve a UI asset — and take the browser's word for who it is.
+
+        The requests this server makes on the user's behalf should look like the
+        browser sitting in front of it, not like a user agent frozen at whatever
+        Chrome was current when this was written. Only real page loads count:
+        the API is full of curl.
+        """
+        agent.remember(self.headers.get("User-Agent"), self.headers.get("Accept-Language"))
         file_path = (WEB_ROOT / name).resolve()
         if not file_path.is_relative_to(WEB_ROOT) or not file_path.is_file():
             return self._json(404, {"error": f"missing {name}"})
@@ -658,7 +757,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self) -> None:  # noqa: N802
-        if urlparse(self.path).path != "/api/ingest":
+        path = urlparse(self.path).path
+        if path == "/api/record":
+            return self._record()
+        if path != "/api/ingest":
             return self._json(404, {"error": "not found"})
         if not self._local():
             return self._json(403, {"error": "ingest is localhost only"})
@@ -679,10 +781,41 @@ class Handler(BaseHTTPRequestHandler):
             _updated_at = when
         _track_chat(payload)
         _record_snapshot(payload)
-        if _sampler is not None:
-            _sampler.track((payload.get("stream") or {}).get("video_id"))
+        stream = payload.get("stream") or {}
+        if _recorder is not None and stream.get("video_id"):
+            # The browser has just walked the catalog; the recorder picks up
+            # from its own cadence rather than repeating that work now.
+            _recorder.track(
+                {
+                    "video_id": stream.get("video_id"),
+                    "url": stream.get("url"),
+                    "slug": stream.get("slug"),
+                    "title": stream.get("title"),
+                    "channel": stream.get("channel_name"),
+                    "primary_category_slug": stream.get("primary_category_slug"),
+                    "secondary_category_slug": stream.get("secondary_category_slug"),
+                }
+            )
+        elif _sampler is not None:
+            _sampler.track(stream.get("video_id"))
         _broadcast({"updated_at": when, **payload})
         self._json(200, {"ok": True, "updated_at": when})
+
+    def _record(self) -> None:
+        """Start recording a stream by URL, with no browser involved."""
+        if not self._local():
+            return self._json(403, {"error": "recording is localhost only"})
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > 8_000:
+            return self._json(400, {"error": "expected {\"url\": \"https://rumble.com/…\"}"})
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return self._json(400, {"error": "invalid json"})
+        if not isinstance(body, dict):
+            return self._json(400, {"error": "expected an object"})
+        result = record_stream(body.get("url") or body.get("video_id") or "")
+        return self._json(200 if result.get("ok") else 400, result)
 
     def _sse(self) -> None:
         self.send_response(200)
@@ -719,13 +852,18 @@ def build_server(
     quiet: bool = False,
     history: bool = True,
     history_dir=None,
+    headless: bool = True,
+    rank_every: int = RANK_EVERY,
 ) -> ThreadingHTTPServer:
     """Bind and return the server. Raises OSError if the port is unavailable."""
     handler = type("Handler", (Handler,), {"quiet": quiet})
     httpd = ThreadingHTTPServer((host, port), handler)
     httpd.daemon_threads = True
     if history:
-        start_history(history_dir)
+        start_history(history_dir, headless=headless, rank_every=rank_every)
+        if headless:
+            # A reboot or an update should not leave a hole in a timeline.
+            threading.Thread(target=resume_recording, daemon=True).start()
     return httpd
 
 

@@ -12,7 +12,14 @@ import webbrowser
 
 from rumble_rank import APP_NAME, __version__
 from rumble_rank.history import default_dir
-from rumble_rank.server import DEFAULT_HOST, DEFAULT_PORT, build_server, stop_history
+from rumble_rank.recorder import RANK_EVERY
+from rumble_rank.server import (
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    build_server,
+    record_stream,
+    stop_history,
+)
 
 
 def _env_int(name: str, fallback: int) -> int:
@@ -59,6 +66,23 @@ def _parser() -> argparse.ArgumentParser:
         help=f"where timelines are stored (default: {default_dir()})",
     )
     p.add_argument(
+        "--no-headless",
+        dest="headless",
+        action="store_false",
+        help="do not keep recording rank when no browser is open",
+    )
+    p.add_argument(
+        "--rank-every",
+        type=int,
+        default=_env_int("RUMBLE_RANK_RANK_EVERY", RANK_EVERY),
+        help="seconds between headless catalog walks (default: %(default)s)",
+    )
+    p.add_argument(
+        "--record",
+        metavar="URL",
+        help="start recording this stream immediately, browser or not",
+    )
+    p.add_argument(
         "--quiet",
         action="store_true",
         help="only log errors, not every request",
@@ -103,6 +127,8 @@ def main(argv: list[str] | None = None) -> int:
             quiet=args.quiet,
             history=args.history,
             history_dir=args.history_dir,
+            headless=args.headless,
+            rank_every=args.rank_every,
         )
     except OSError as exc:
         if exc.errno == errno.EADDRINUSE:
@@ -125,6 +151,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.history:
         print(f"  data  {args.history_dir or default_dir()}")
     print("  stop  Ctrl+C")
+
+    if args.record:
+        started = record_stream(args.record)
+        if started.get("ok"):
+            recording = started["recording"]
+            print(f"  rec  {recording.get('title') or recording.get('video_id')}"
+                  f" · every {recording['rank_every']}s")
+        else:
+            print(f"  rec  not recording: {started.get('error')}", file=sys.stderr)
 
     if args.browser and not _headless():
         _open_browser(url)

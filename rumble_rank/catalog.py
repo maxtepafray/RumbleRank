@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Reading Rumble's live listings from the server, so a recording does not need
+a browser open to keep its rank up to date.
+
+The page in `web/app.js` has always done this walk itself. It still does — this
+is a second implementation, not a replacement, and the duplication is the price
+of recording with nothing open. It is kept as small as that job allows: the
+timeline stores a global rank, the size of the field, and a rank per category,
+so only the parts of a card that decide those are read here. Titles, thumbnails,
+likes, editor picks and viewer histograms stay with the page.
+
+Rumble's markup will drift. When it does, this notices in the most obvious way
+available — a walk that suddenly parses nothing — and `scripts/test_catalog.py`
+checks both implementations against the same saved pages so they cannot quietly
+disagree.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import ssl
+import time
+import urllib.error
+import urllib.request
+
+from rumble_rank import agent
+
+BASE = "https://rumble.com"
+WATCHING_NOW = "https://wn0.rumble.com/service.php?name=video.watching-now"
+#: The page stops here too; a listing longer than this is a bug somewhere else.
+MAX_PAGES = 80
+FETCH_TIMEOUT = 25
+#: Rumble is being walked a page at a time; do not hammer it.
+PAGE_PAUSE = 0.15
+
+_SSL = ssl.create_default_context()
+
+CARD_SPLIT = re.compile(r'class="videostream thumbnail__grid-{1,2}item"')
+LIVE_MARK = re.compile(r"videostream__status--live")
+VIDEO_ID = re.compile(r'data-video-id="(\d+)"')
+CARD_HREF = re.compile(
+    r'class="(?:videostream__link|title__link)[^"]*"[^>]*href="([^"]+)"', re.I
+)
+WATCHING = re.compile(r'class="videostream__number">\s*([^<]+)', re.I)
+NEXT_PAGE = re.compile(r'rel=["\']?next["\']?', re.I)
+PAGE_SLUG = re.compile(
+    r"^(?:https?://(?:www\.)?rumble\.com/)?(v(?!ideos)[0-9a-z]+)(?:-[^/?#]*)?(?:\.html)?(?:[?#].*)?$",
+    re.I,
+)
+CATEGORY_GRID = re.compile(r'<rum-videos-grid\b[^>]*collection="category\.videos"', re.I)
+CATEGORY_TAG = re.compile(
+    r'<a href=([^\s>]+) class="video-category-tag([^"]*)">\s*([^<]+)', re.I
+)
+STREAM_VIDEO_ID = re.compile(r"video_id:\s*(\d+)")
+LIKES = re.compile(r'data-js="rumbles_up_votes">\s*([^<]+)', re.I)
+CHAT_ARGS = re.compile(r'RumbleChat\(\s*["\']([^"\']+)["\']\s*,\s*["\'][^"\']*["\']\s*,\s*(\d+)', re.I)
+#: The page prefers the h1 and falls back to og:title, whose attributes appear
+#: in either order; match the same two, the same way round.
+TITLE_H1 = re.compile(r'<h1 class="h1">\s*([\s\S]*?)\s*</h1>', re.I)
+TITLE_META = re.compile(r'og:title["\']?[^>]*?content=["\']([^"\']+)', re.I)
+CHANNEL = re.compile(r'class="media-heading-name[^"]*">\s*([\s\S]*?)\s*</div>', re.I)
+CANONICAL = re.compile(r'<link\s+rel=["\']canonical["\']\s+href=["\']([^"\']+)', re.I)
+HUMAN_NUMBER = re.compile(r"^([+-]?(?:\d+\.?\d*|\.\d+))([kmb])?$", re.I)
+TAGS = re.compile(r"<[^>]+>")
+
+
+def parse_human_number(text: object) -> int | None:
+    """"1.2K" -> 1200. Same shapes the page handles, same answers."""
+    if text is None:
+        return None
+    raw = unescape(str(text)).strip().replace(",", "").replace(" ", "")
+    raw = re.sub(r"\s", "", raw)
+    if not raw:
+        return None
+    found = HUMAN_NUMBER.match(raw)
+    if not found:
+        digits = re.sub(r"[^\d.]", "", raw)
+        return round(float(digits)) if digits else None
+    scale = {"": 1, "k": 1e3, "m": 1e6, "b": 1e9}[(found.group(2) or "").lower()]
+    return round(float(found.group(1)) * scale)
+
+
+def unescape(text: str) -> str:
+    for entity, char in (
+        ("&amp;", "&"),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", '"'),
+        ("&#39;", "'"),
+        ("&nbsp;", " "),
+    ):
+        text = text.replace(entity, char)
+    return text
+
+
+def slug_from_url(url: object) -> str | None:
+    text = str(url or "").strip()
+    found = PAGE_SLUG.match(text)
+    if not found and "/" in text:
+        found = PAGE_SLUG.match(text.rsplit("/", 1)[-1])
+    return found.group(1).lower() if found else None
+
+
+def absolute_url(href: object) -> str:
+    text = str(href or "")
+    if text.startswith("http"):
+        return text
+    return f"{BASE}{text}" if text.startswith("/") else f"{BASE}/{text}"
+
+
+def fetch_text(url: str, opener=None) -> tuple[int, str]:
+    """(status, body). A 404 is a fact about the listing, not a failure."""
+    if opener is not None:
+        return opener(url)
+    request = urllib.request.Request(url, headers=agent.headers())
+    try:
+        with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT, context=_SSL) as response:
+            return response.status, response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, ""
+
+
+def parse_live_cards(html: str) -> list[dict]:
+    """The live cards on /browse/live, as {video_id, slug, watching_now}."""
+    starts = [m.start() for m in CARD_SPLIT.finditer(html)]
+    cards = []
+    for i, start in enumerate(starts):
+        block = html[start : starts[i + 1] if i + 1 < len(starts) else len(html)]
+        if not LIVE_MARK.search(block):
+            continue
+        video_id = VIDEO_ID.search(block)
+        href = CARD_HREF.search(block)
+        if not video_id or not href:
+            continue
+        watching = WATCHING.search(block)
+        cards.append(
+            {
+                "video_id": int(video_id.group(1)),
+                "slug": slug_from_url(href.group(1)) or "",
+                "watching_now": parse_human_number(watching.group(1)) or 0 if watching else 0,
+            }
+        )
+    return cards
+
+
+def _extract_json_object(html: str, start: int) -> dict | None:
+    """The object inside the <script type="application/json"> at `start`."""
+    opening = html.find(">", start)
+    if opening < 0:
+        return None
+    closing = html.find("</script>", opening)
+    if closing < 0:
+        return None
+    try:
+        loaded = json.loads(html[opening + 1 : closing].strip())
+    except json.JSONDecodeError:
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def parse_category_cards(html: str) -> list[dict]:
+    """The live entries in a category page's grid, which is JSON, not markup."""
+    grid = CATEGORY_GRID.search(html)
+    if not grid:
+        return []
+    script = html.find('<script type="application/json">', grid.start())
+    if script < 0:
+        return []
+    data = _extract_json_object(html, script)
+    cards = []
+    for item in (data or {}).get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("object_type") and item.get("object_type") != "video":
+            continue
+        if not (item.get("live") is True or item.get("livestream_status") == 2):
+            continue
+        cards.append(
+            {
+                "video_id": int(item.get("id") or 0),
+                "slug": slug_from_url(item.get("relative_url") or item.get("url")) or "",
+                "watching_now": int(item.get("watching_now") or 0),
+            }
+        )
+    return cards
+
+
+def parse_stream_page(html: str, url: str = "") -> dict:
+    """What the recorder needs off a stream page: who it is and where it is filed."""
+    page_url = (url or "").split("?")[0]
+    canonical = CANONICAL.search(html)
+    if canonical:
+        page_url = canonical.group(1)
+    video_id = STREAM_VIDEO_ID.search(html)
+    chat = CHAT_ARGS.search(html)
+    likes = LIKES.search(html)
+    title = TITLE_H1.search(html) or TITLE_META.search(html)
+    channel = CHANNEL.search(html)
+    primary = secondary = None
+    primary_label = secondary_label = None
+    for href, classes, label in CATEGORY_TAG.findall(html):
+        slug = href.strip("\"'").rsplit("/", 1)[-1].split("?")[0]
+        name = unescape(label).strip()
+        if "primary" in classes and not primary:
+            primary, primary_label = slug, name
+        elif "secondary" in classes and not secondary:
+            secondary, secondary_label = slug, name
+    return {
+        "url": page_url,
+        "slug": slug_from_url(page_url) or "",
+        "video_id": int(video_id.group(1)) if video_id else None,
+        "chat_id": int(chat.group(2)) if chat else (int(video_id.group(1)) if video_id else None),
+        "chat_api": chat.group(1) if chat else None,
+        "title": unescape(TAGS.sub("", title.group(1))).strip() if title else "",
+        "channel_name": unescape(TAGS.sub("", channel.group(1))).strip() if channel else "",
+        "likes": parse_human_number(likes.group(1)) if likes else None,
+        "primary_category_slug": primary,
+        "primary_category": primary_label,
+        "secondary_category_slug": secondary,
+        "secondary_category": secondary_label,
+    }
+
+
+def watching_now(video_id: object, opener=None) -> dict | None:
+    """Exact viewers and whether it is still going, from the same service the page uses."""
+    url = f"{WATCHING_NOW}&video_id={int(video_id)}"
+    try:
+        if opener is not None:
+            payload = opener(url)
+        else:
+            request = urllib.request.Request(url, headers=agent.headers("application/json"))
+            with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT, context=_SSL) as response:
+                payload = json.loads(response.read().decode("utf-8", "replace"))
+    except (OSError, urllib.error.HTTPError, ValueError):
+        return None
+    data = (payload or {}).get("data")
+    if not data:
+        return None
+    status = data.get("livestream_status")
+    return {
+        "video_id": int(data.get("video_id") or video_id),
+        "viewers": int(data.get("num_watching_now") or data.get("viewer_count") or 0),
+        "livestream_status": status,
+        "is_live": status == 2,
+        "streamed_on_ts": data.get("ls_streamed_on_ts"),
+    }
+
+
+def walk(path: str, parser, opener=None, pause: float = PAGE_PAUSE) -> list[dict]:
+    """Page through a listing until it stops offering a next one."""
+    seen = set()
+    cards = []
+    for page in range(1, MAX_PAGES + 1):
+        joiner = "&" if "?" in path else "?"
+        url = f"{BASE}{path}" if page == 1 else f"{BASE}{path}{joiner}page={page}"
+        status, html = fetch_text(url, opener)
+        if status != 200 or not html:
+            break
+        found = parser(html)
+        if not found:
+            break
+        for card in found:
+            if card["video_id"] in seen:
+                continue
+            seen.add(card["video_id"])
+            cards.append(card)
+        if not NEXT_PAGE.search(html):
+            break
+        if pause:
+            time.sleep(pause)
+    return cards
+
+
+def live_catalog(opener=None, pause: float = PAGE_PAUSE) -> list[dict]:
+    return walk("/browse/live", parse_live_cards, opener, pause)
+
+
+def category_catalog(slug: str, opener=None, pause: float = PAGE_PAUSE) -> list[dict]:
+    return walk(f"/category/{slug}", parse_category_cards, opener, pause)
+
+
+def rank_in(cards: list[dict], video_id: object, viewers: int | None) -> dict:
+    """Where a stream sits in a listing, counting from the top.
+
+    `viewers` is the exact count from watching-now, which is fresher than the
+    number printed on a card, so it is preferred when the stream is in the list
+    and used to place it when it is not listed yet.
+    """
+    key = int(video_id or 0)
+    listed = any(card["video_id"] == key for card in cards)
+    mine = viewers
+    if mine is None:
+        for card in cards:
+            if card["video_id"] == key:
+                mine = card["watching_now"]
+                break
+    if mine is None:
+        return {"rank": None, "catalog_size": len(cards), "found": listed}
+    ahead = sum(
+        1 for card in cards if card["video_id"] != key and (card["watching_now"] or 0) > mine
+    )
+    return {
+        "rank": ahead + 1,
+        "catalog_size": len(cards) if listed else len(cards) + 1,
+        "found": listed,
+    }

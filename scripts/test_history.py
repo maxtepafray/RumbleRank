@@ -87,6 +87,16 @@ for i in range(H.MAX_POINTS + 50):
 ok("memory is capped at MAX_POINTS", len(capped.series(8)) == H.MAX_POINTS, len(capped.series(8)))
 ok("...keeping the newest", capped.series(8)[-1]["v"] == H.MAX_POINTS + 49)
 
+# Points do not always arrive in time order: a rank is stamped when its catalog
+# walk finished, while the 30s sampler keeps writing throughout it.
+jumbled = store("jumbled")
+jumbled.record(20, {"t": NOW + 60, "v": 3})
+jumbled.record(20, {"t": NOW, "v": 1, "r": 5})
+jumbled.record(20, {"t": NOW + 30, "v": 2})
+ok("a series comes back in time order", [p["v"] for p in jumbled.series(20)] == [1, 2, 3],
+   [p["v"] for p in jumbled.series(20)])
+ok("...however they arrived", [p["t"] for p in jumbled.series(20)] == sorted(p["t"] for p in jumbled.series(20)))
+
 # --- since / limit ----------------------------------------------------------
 
 # Whole seconds: stored timestamps round to 0.1s, so a `since` taken from an

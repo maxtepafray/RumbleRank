@@ -31,11 +31,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from rumble_rank import agent
+
 WATCHING_NOW = "https://wn0.rumble.com/service.php?name=video.watching-now"
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-)
 
 #: A stream key becomes a filename, so it may only be what a video id can be.
 SAFE_KEY = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -82,7 +80,7 @@ def watching_now(video_id: int | str, opener=None) -> int | None:
         if opener is not None:
             payload = opener(url)
         else:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            req = urllib.request.Request(url, headers=agent.headers("application/json"))
             with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
                 payload = json.loads(resp.read().decode("utf-8", "replace"))
     except (OSError, urllib.error.HTTPError, ValueError):
@@ -239,6 +237,11 @@ class HistoryStore:
                 self._points[key] = self._load(key)
                 self._loaded.add(key)
             points = list(self._points.get(key) or [])
+        # A rank point is stamped when its catalog walk finished, and the 30s
+        # sampler writes while that walk is running, so arrival order is not
+        # time order. Everything downstream — charts, exports, switch detection
+        # — assumes it is.
+        points.sort(key=lambda p: p.get("t", 0))
         if since:
             points = [p for p in points if p.get("t", 0) >= since]
         if limit and len(points) > limit:
@@ -282,7 +285,9 @@ class HistoryStore:
     # ------------------------------------------------------------- identity
 
     #: What a recording is allowed to remember about itself.
-    META_FIELDS = ("title", "channel", "url", "slug")
+    META_FIELDS = ("title", "channel", "url", "slug", "ended_because")
+    #: Same, but kept as numbers rather than text.
+    META_NUMBERS = ("ended_at",)
 
     def note(self, video_id: object, meta: dict) -> dict:
         """Remember what a stream is called, so a recording is not just an id.
@@ -302,9 +307,16 @@ class HistoryStore:
             current = dict(self._meta.get(key) or {})
             merged = dict(current)
             merged["video_id"] = key
-            for field in self.META_FIELDS:
-                value = meta.get(field)
-                if value:
+            for field in self.META_FIELDS + self.META_NUMBERS:
+                if field not in meta:
+                    continue
+                value = meta[field]
+                # An explicit None clears — a stream that came back is not ended.
+                if value is None:
+                    merged.pop(field, None)
+                elif field in self.META_NUMBERS:
+                    merged[field] = value
+                elif value:
                     merged[field] = str(value)
             cats = dict(current.get("categories") or {})
             for slug, label in (meta.get("categories") or {}).items():
