@@ -392,6 +392,26 @@ class Handler(BaseHTTPRequestHandler):
         points = _history.series(
             video_id, since=since or None, limit=int(number("points", 600)) or None
         )
+        # Where the stream changed what it was filed under — swapping games,
+        # usually. Derived from the points rather than stored separately: each
+        # ranked point carries the categories it was ranked in.
+        switches = []
+        previous = None
+        for point in points:
+            cats = point.get("cr")
+            if not isinstance(cats, dict):
+                continue
+            slugs = sorted(cats)
+            if previous is not None and slugs != previous:
+                switches.append(
+                    {
+                        "t": point["t"],
+                        "added": [s for s in slugs if s not in previous],
+                        "removed": [s for s in previous if s not in slugs],
+                    }
+                )
+            previous = slugs
+
         # The most recent start we know of: from the points themselves, else the
         # snapshot in hand.
         started_at = None
@@ -407,6 +427,7 @@ class Handler(BaseHTTPRequestHandler):
             {
                 "video_id": video_id,
                 "started_at": started_at,
+                "category_switches": switches,
                 "points": points,
                 "count": len(points),
                 "sample_seconds": _sampler.every if _sampler else None,

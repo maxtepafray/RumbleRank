@@ -261,6 +261,14 @@ Three toggles under **Scales**:
 Hover for exact values — every drawn metric gets a marker and a row in the
 tooltip, and a sparsely-sampled one says when it was last measured.
 
+**Game and category switches** are caught for free: each ranked point records
+the categories it was ranked in, so a change between two of them is a switch.
+They are marked on the chart, counted in the caption, listed in the tooltip
+("In category: Chrono Trigger, since 07:45 PM"), and served as
+`category_switches` on `/api/history`. Only ranked points carry categories, so a
+switch is dated no more precisely than the ranks either side of it — rank more
+often (auto-refresh) and the timing tightens.
+
 Two cadences, because the two numbers cost very different amounts. Viewers (`v`)
 and chat (`c`, `e`, `m`) are cheap, so a sampler takes them every 30 seconds
 whether or not a browser is open — leave the app running and the curve keeps

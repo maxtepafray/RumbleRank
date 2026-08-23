@@ -1179,6 +1179,44 @@
     return out;
   }
 
+  /* When the stream changed what it was filed under — swapping games, usually.
+   * Derived from the ranked points rather than recorded separately: each one
+   * carries the categories it was ranked in, so a change between two of them is
+   * the switch. Only ranked points carry categories, so the moment is known no
+   * more precisely than the ranks either side of it. */
+  function categorySwitches(points, categoryLabels) {
+    /* The payload only knows the categories the stream is in now, so a game it
+     * has since left has no label to look up — tidy the slug instead of
+     * printing "atelier-ryza" at someone. */
+    const name = (slug) =>
+      (categoryLabels && categoryLabels[slug]) ||
+      String(slug)
+        .split("-")
+        .map((word) => (word ? word[0].toUpperCase() + word.slice(1) : word))
+        .join(" ");
+    const out = [];
+    let previous = null;
+    for (const point of points || []) {
+      if (!point.cr) continue;
+      const slugs = Object.keys(point.cr).sort();
+      if (previous) {
+        const added = slugs.filter((slug) => previous.indexOf(slug) < 0);
+        const removed = previous.filter((slug) => slugs.indexOf(slug) < 0);
+        if (added.length || removed.length) {
+          out.push({
+            t: point.t,
+            added: added.map(name),
+            removed: removed.map(name),
+            added_slugs: added,
+            removed_slugs: removed,
+          });
+        }
+      }
+      previous = slugs;
+    }
+    return out;
+  }
+
   /* Smallest 1/2/5 x 10^k at or above a value — a floor for a log axis that is
    * a number a person would have picked. */
   function logBound(value) {
@@ -1414,6 +1452,7 @@
       t1,
       span,
       lines,
+      switches: categorySwitches(points, categoryLabels),
       axisLabels,
       gridTicks,
       leftMeta: (lines.find((l) => l.side === "left" && l.solo) || {}).meta || null,
@@ -1529,6 +1568,25 @@
       )
       .join("");
 
+    /* A switch is worth seeing even when no rank line is drawn: it explains
+     * why a rank jumped, or why a category line simply stops. */
+    const switches = categorySwitches(points, categoryLabels)
+      .filter((event) => event.t >= m.t0 && event.t <= m.t1)
+      .map((event, i) => {
+        const px = m.x(event.t);
+        const label = event.added.length
+          ? `→ ${event.added.join(", ")}`
+          : `left ${event.removed.join(", ")}`;
+        /* Alternate the label height so two switches close together do not
+         * print over each other. */
+        const y = pad.t + 10 + (i % 2) * 12;
+        const anchor = px > W * 0.7 ? "end" : "start";
+        const dx = anchor === "end" ? -4 : 4;
+        return `<line class="hswitch" x1="${px.toFixed(1)}" y1="${pad.t}" x2="${px.toFixed(1)}" y2="${floor}"></line>
+          <text class="ha hswitch-label" style="text-anchor:${anchor}" x="${(px + dx).toFixed(1)}" y="${y}">${escapeHtml(label)}</text>`;
+      })
+      .join("");
+
     const hover = `<line class="hguide" x1="0" y1="${pad.t}" x2="0" y2="${floor}" hidden></line>
       ${marks}
       <rect class="hcatch" x="${pad.l}" y="${pad.t}" width="${plotW}" height="${plotH}"></rect>`;
@@ -1543,7 +1601,7 @@
       .join("");
 
     return `<svg viewBox="0 0 ${W} ${H}" class="hchart" role="img" aria-label="Stream metrics over time">
-      ${grid}${timeAxis}${series}${axis}${hover}
+      ${grid}${timeAxis}${switches}${series}${axis}${hover}
     </svg>
     <div class="htip" hidden></div>
     <p class="hlegend">${legend}${
@@ -2631,6 +2689,15 @@
       if (ranks.length) {
         bits.push(`best #${Math.min(...ranks.map((p) => p.r))} global`);
       }
+      const switched = categorySwitches(points, categoryLabels());
+      if (switched.length) {
+        const last = switched[switched.length - 1];
+        bits.push(
+          switched.length === 1
+            ? `switched to ${last.added.join(", ") || "another category"} at ${clockAt(last.t)}`
+            : `${switched.length} category switches, last at ${clockAt(last.t)}`
+        );
+      }
       if (!series.persisted) bits.push("not being saved to disk");
       note.textContent = bits.join(" · ");
     }
@@ -2729,6 +2796,15 @@
         if (i < 0) continue;
         const near = line.pts[i];
         rows.push([line.meta.label, `${formatMetric(line.meta, near.value)} (${clockAt(near.t)})`]);
+      }
+      /* Which switch the cursor is sitting after, when there was one. */
+      const switched = model.switches || [];
+      let current = null;
+      for (const event of switched) {
+        if (event.t <= point.t) current = event;
+      }
+      if (current && current.added.length) {
+        rows.push(["In category", `${current.added.join(", ")} (since ${clockAt(current.t)})`]);
       }
       const into = startedAt ? elapsedLabel(point.t - startedAt) : "";
       return (
@@ -3083,6 +3159,7 @@
     historySvg,
     historyModel,
     availableMetrics,
+    categorySwitches,
     logTicks,
     logBound,
     nearestIndex,

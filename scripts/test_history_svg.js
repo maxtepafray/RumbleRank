@@ -12,7 +12,7 @@ const src = fs.readFileSync(target, "utf8");
 const loc = { hostname: "127.0.0.1", protocol: "http:" };
 const g = { location: loc };
 new Function("window", "location", src)(g, loc);
-const { historySvg, historyModel, nearestIndex, axisTicks, elapsedLabel, availableMetrics, logTicks, logBound } =
+const { historySvg, historyModel, nearestIndex, axisTicks, elapsedLabel, availableMetrics, logTicks, logBound, categorySwitches } =
   g.RumbleRank;
 
 let fails = 0;
@@ -194,6 +194,44 @@ ok("a flat overlay does not divide by zero", !Number.isNaN(flatChat.lines[0].y(5
 ok("a chosen metric the series lacks is simply absent", flatChat.lines.length === 1,
    flatChat.lines.map((l) => l.meta.key));
 ok("an empty choice falls back to the default pair", historyModel(rich, []).lines.map((l) => l.meta.key).join(",") === "v,r");
+
+// --- catching a mid-stream game change ---------------------------------------
+
+const NAMES = { gaming: "Gaming", "sea-of-stars": "Sea of Stars", "atelier-ryza": "Atelier Ryza" };
+const swapped = [
+  { t: T, cr: { gaming: 5, "sea-of-stars": 2 } },
+  { t: T + 60, v: 10 },
+  { t: T + 120, cr: { gaming: 4, "sea-of-stars": 2 } },
+  { t: T + 180, cr: { gaming: 4, "atelier-ryza": 1 } },
+  { t: T + 240, cr: { gaming: 3, "atelier-ryza": 1 } },
+];
+const swaps = categorySwitches(swapped, NAMES);
+ok("a game swap is caught", swaps.length === 1, swaps);
+ok("...at the first rank that shows it", swaps[0].t === T + 180, swaps[0].t);
+ok("...naming what it moved to", swaps[0].added.join() === "Atelier Ryza", swaps[0].added);
+ok("...and what it left", swaps[0].removed.join() === "Sea of Stars", swaps[0].removed);
+ok("a steady stream reports no swaps",
+   categorySwitches([{ t: T, cr: { gaming: 5 } }, { t: T + 60, cr: { gaming: 4 } }], NAMES).length === 0);
+ok("a rank change alone is not a swap",
+   categorySwitches([{ t: T, cr: { gaming: 5 } }, { t: T + 60, cr: { gaming: 1 } }], NAMES).length === 0);
+ok("the first ranked point is a baseline, not a swap",
+   categorySwitches([{ t: T, cr: { gaming: 5 } }], NAMES).length === 0);
+ok("samples without categories are skipped, not read as leaving one",
+   categorySwitches([{ t: T, cr: { gaming: 5 } }, { t: T + 30, v: 9 }, { t: T + 60, cr: { gaming: 5 } }], NAMES).length === 0);
+ok("adding a second category counts", (() => {
+  const added = categorySwitches([{ t: T, cr: { gaming: 5 } }, { t: T + 60, cr: { gaming: 5, "atelier-ryza": 2 } }], NAMES);
+  return added.length === 1 && added[0].added.join() === "Atelier Ryza" && !added[0].removed.length;
+})());
+ok("an unnamed slug is tidied rather than printed raw",
+   categorySwitches(swapped)[0].added.join() === "Atelier Ryza",
+   categorySwitches(swapped)[0].added);
+ok("...and the slug is still reported for machines",
+   categorySwitches(swapped)[0].added_slugs.join() === "atelier-ryza");
+
+const swapSvg = historySvg(swapped, null, ["cr:gaming"], NAMES);
+ok("the swap is marked on the chart", swapSvg.includes("hswitch"));
+ok("...and labelled with the new game", swapSvg.includes("→ Atelier Ryza"));
+ok("a chart with no swaps has no markers", !historySvg(real, null, ["v", "r"]).includes("hswitch"));
 
 // --- crowded numbers get pushed apart and tethered ---------------------------
 
