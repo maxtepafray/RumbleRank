@@ -17,7 +17,7 @@
       ? document.currentScript.src
       : "";
 
-  const VERSION = "0.9.1";
+  const VERSION = "0.9.2";
 
   const BASE = "https://rumble.com";
   const WATCHING_NOW = "https://wn0.rumble.com/service.php?name=video.watching-now";
