@@ -95,7 +95,9 @@ def watching_now(video_id: int | str, opener=None) -> int | None:
 
 class HistoryStore:
     #: Which keys a point may carry. Subclasses record other kinds of series.
-    POINT_FIELDS = ("v", "r", "n", "e", "c", "m", "l", "s", "cp")
+    #: st marks a point recorded before the stream started; sc is when it was
+    #: scheduled for.
+    POINT_FIELDS = ("v", "r", "n", "e", "c", "m", "l", "s", "cp", "st", "sc")
 
     """Per-stream timelines, in memory and mirrored to JSONL on disk.
 
@@ -290,7 +292,7 @@ class HistoryStore:
     #: What a recording is allowed to remember about itself.
     META_FIELDS = ("title", "channel", "channel_url", "url", "slug", "ended_because")
     #: Same, but kept as numbers rather than text.
-    META_NUMBERS = ("ended_at",)
+    META_NUMBERS = ("ended_at", "went_live_at")
 
     def note(self, video_id: object, meta: dict) -> dict:
         """Remember what a stream is called, so a recording is not just an id.

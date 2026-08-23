@@ -1369,6 +1369,21 @@
    * carries the categories it was ranked in, so a change between two of them is
    * the switch. Only ranked points carry categories, so the moment is known no
    * more precisely than the ranks either side of it. */
+  /* Where a stream stopped waiting and began. Points recorded before the start
+   * carry st=1; the first one without it is the moment it went live, which is
+   * worth marking because everything after it means something different. */
+  function wentLiveAt(points) {
+    let waited = false;
+    for (const point of points || []) {
+      if (point.st === 1) {
+        waited = true;
+        continue;
+      }
+      if (waited) return point.t;
+    }
+    return null;
+  }
+
   function categorySwitches(points, categoryLabels) {
     /* The payload only knows the categories the stream is in now, so a game it
      * has since left has no label to look up — prettyCategory tidies the slug
@@ -1460,6 +1475,11 @@
     /* Events get a rail of their own above the plot. Inside it, their labels
      * competed with the lines for the same pixels. */
     const events = categorySwitches(points, categoryLabels);
+    const started = wentLiveAt(points);
+    if (started) {
+      events.push({ t: started, added: [], removed: [], went_live: true });
+      events.sort((a, b) => a.t - b.t);
+    }
     const headH = events.length ? EVENT_RAIL_HEIGHT : 0;
     const pad = { t: 14 + headH, r: 62, b: 42, l: 62 };
     const plotW = W - pad.l - pad.r;
@@ -1624,9 +1644,11 @@
     const railEvents = [];
     for (const event of events) {
       if (event.t < t0 || event.t > t1) continue;
-      const text = event.added.length
-        ? `→ ${event.added.join(", ")}`
-        : `left ${event.removed.join(", ")}`;
+      const text = event.went_live
+        ? "went live"
+        : event.added.length
+          ? `→ ${event.added.join(", ")}`
+          : `left ${event.removed.join(", ")}`;
       railEvents.push({
         t: event.t,
         text,
@@ -1926,6 +1948,15 @@
     if (viewers.length) bits.push(`peak ${fmt(Math.max(...viewers))} watching`);
     const ranks = points.filter((p) => p.r != null).map((p) => p.r);
     if (ranks.length) bits.push(`best #${fmt(Math.min(...ranks))} global`);
+    const waited = points.filter((p) => p.st === 1);
+    if (waited.length) {
+      const start = wentLiveAt(points);
+      bits.push(
+        start
+          ? `${spanLabel(start - waited[0].t)} of pre-stream, ${fmt(Math.max(...waited.map((p) => p.v || 0)))} waiting at most`
+          : `waiting to start · ${fmt(waited[waited.length - 1].v || 0)} here already`
+      );
+    }
     const switched = categorySwitches(points, options.categoryLabels);
     if (switched.length) {
       const lastSwitch = switched[switched.length - 1];
@@ -4062,6 +4093,7 @@
     seriesIsLive,
     clockAt,
     categorySwitches,
+    wentLiveAt,
     logTicks,
     logBound,
     nearestIndex,

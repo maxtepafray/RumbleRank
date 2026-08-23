@@ -50,7 +50,7 @@ from rumble_rank.channels import key as channel_key
 from rumble_rank.climate import ClimateStore
 from rumble_rank.climate import default_dir as climate_dir
 from rumble_rank.history import HistoryStore, Sampler
-from rumble_rank.recorder import RANK_EVERY, Recorder
+from rumble_rank.recorder import CHANNEL_EVERY, CLIMATE_EVERY, RANK_EVERY, Recorder
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -99,6 +99,8 @@ def start_history(
     every: int = None,
     headless: bool = True,
     rank_every: int = RANK_EVERY,
+    climate_every: int = CLIMATE_EVERY,
+    channel_every: int = CHANNEL_EVERY,
 ) -> HistoryStore:
     """Create the store and start the sampler. Idempotent."""
     global _history, _sampler, _recorder, _climate, _channels
@@ -120,6 +122,8 @@ def start_history(
         _recorder = Recorder(
             _history,
             every=rank_every,
+            climate_every=climate_every,
+            channel_every=channel_every,
             sampler=_sampler,
             climate_store=_climate,
             channels=_channels,
@@ -167,9 +171,12 @@ def record_stream(url_or_id: str) -> dict:
     live = catalog.watching_now(video_id)
     if not live:
         return {"ok": False, "error": "the watching-now service would not answer"}
-    if not live["is_live"]:
+    waiting = live.get("livestream_status") == catalog.STATUS_WAITING
+    if not live["is_live"] and not waiting:
         return {"ok": False, "error": "that stream is not live"}
     stream = {
+        # Recording a stream that has not started is the point of asking early.
+        "waiting": waiting,
         "video_id": video_id,
         "url": page.get("url") or url,
         "slug": page.get("slug"),
@@ -179,6 +186,8 @@ def record_stream(url_or_id: str) -> dict:
         "secondary_category_slug": page.get("secondary_category_slug"),
     }
     _recorder.track(stream, rank_now=True)
+    if waiting:
+        _history.note(video_id, {"title": page.get("title"), "url": stream["url"]})
     if page.get("chat_id"):
         _track_chat({"stream": {"chat_id": page["chat_id"], "chat_api": page.get("chat_api")}})
     return {"ok": True, "recording": _recorder.status(), "viewers": live["viewers"]}
@@ -945,13 +954,21 @@ def build_server(
     history_dir=None,
     headless: bool = True,
     rank_every: int = RANK_EVERY,
+    climate_every: int = CLIMATE_EVERY,
+    channel_every: int = CHANNEL_EVERY,
 ) -> ThreadingHTTPServer:
     """Bind and return the server. Raises OSError if the port is unavailable."""
     handler = type("Handler", (Handler,), {"quiet": quiet})
     httpd = ThreadingHTTPServer((host, port), handler)
     httpd.daemon_threads = True
     if history:
-        start_history(history_dir, headless=headless, rank_every=rank_every)
+        start_history(
+            history_dir,
+            headless=headless,
+            rank_every=rank_every,
+            climate_every=climate_every,
+            channel_every=channel_every,
+        )
         if headless:
             # A reboot or an update should not leave a hole in a timeline.
             threading.Thread(target=resume_recording, daemon=True).start()

@@ -16,6 +16,7 @@ const {
   historySvg, historyModel, nearestIndex, axisTicks, elapsedLabel, availableMetrics,
   logTicks, logBound, categorySwitches, historyCaption, historyExportUrl,
   primarySlugFromPoints, recordingLabel, seriesIsLive, maybeStillLive, recordingUrl,
+  wentLiveAt, climateCaption, climateBarsHtml, CLIMATE_METRICS,
 } = g.RumbleRank;
 
 let fails = 0;
@@ -327,6 +328,54 @@ ok("...and tethered back to when they happened",
 ok("...without running off the right edge",
    crowdedEvents.events.every((e) => e.x < crowdedEvents.W - crowdedEvents.pad.r),
    crowdedEvents.events.map((e) => e.x));
+
+// --- a stream recorded before it started -----------------------------------------
+
+const PRE = [
+  { t: T, v: 3, st: 1, sc: T + 600 },
+  { t: T + 120, v: 9, st: 1 },
+  { t: T + 240, v: 14, st: 1 },
+  { t: T + 360, v: 40, r: 120, n: 800 },
+  { t: T + 480, v: 66, r: 98, n: 800 },
+];
+ok("the moment it went live is the first point without a wait marker",
+   wentLiveAt(PRE) === T + 360, wentLiveAt(PRE));
+ok("a stream that never waited has no such moment", wentLiveAt(real) === null);
+ok("one still waiting has not gone live", wentLiveAt(PRE.slice(0, 3)) === null);
+const preSvg = historySvg(PRE, T + 360, ["v", "r"]);
+ok("the start is marked on the rail", preSvg.includes(">went live<"), preSvg.slice(0, 60));
+ok("the wait is described",
+   historyCaption({ points: PRE, started_at: T + 360, last_at: T + 480, tracked: true, sample_seconds: 30 },
+     { now: T + 500 }).includes("of pre-stream"));
+ok("...and while it is still waiting, said plainly",
+   historyCaption({ points: PRE.slice(0, 3), last_at: T + 240, tracked: true, sample_seconds: 30 },
+     { now: T + 250 }).includes("waiting to start"));
+
+// --- the climate draws with the same chart ------------------------------------------
+
+const WEATHER = [];
+for (let i = 0; i < 48; i++) {
+  WEATHER.push({ t: T + i * 1800, n: 780 + i, v: 20000 + i * 90, w: 470 + i, md: 1, p9: 21,
+    mx: 8300 + i * 5, av: 26.3, b: [329, 179, 83, 63, 78, 22, 23, 11, 8, 0, 3, 1] });
+}
+const weatherSeries = {
+  points: WEATHER,
+  buckets: [{ min: 0, max: 0 }, { min: 1, max: 2 }, { min: 3, max: 5 }, { min: 6, max: 10 },
+            { min: 11, max: 25 }, { min: 26, max: 50 }, { min: 51, max: 100 }, { min: 101, max: 250 },
+            { min: 251, max: 500 }, { min: 501, max: 1000 }, { min: 1001, max: 2500 }, { min: 2501, max: null }],
+  persisted: true,
+};
+const weatherSvg = historySvg(WEATHER, null, ["n", "v", "mx"], {}, {}, null, CLIMATE_METRICS);
+ok("a different metric registry draws", (weatherSvg.match(/hs-line/g) || []).length === 3);
+ok("...without NaN", !/NaN/.test(weatherSvg));
+ok("...and with numbers on the side", (weatherSvg.match(/ha-metric/g) || []).length > 2);
+ok("the climate caption reads plainly", climateCaption(weatherSeries).startsWith("827 live right now"),
+   climateCaption(weatherSeries).slice(0, 40));
+ok("the distribution draws a bar per bucket",
+   (climateBarsHtml(weatherSeries).match(/chart-col/g) || []).length === 12);
+ok("...and says how many have nobody watching",
+   climateBarsHtml(weatherSeries).includes("nobody watching"));
+ok("no readings, no bars", climateBarsHtml({ points: [], buckets: [] }) === "");
 
 // --- crowded numbers get pushed apart and tethered ---------------------------
 

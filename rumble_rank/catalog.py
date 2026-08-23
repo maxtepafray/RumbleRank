@@ -201,6 +201,66 @@ def parse_category_cards(html: str) -> list[dict]:
     return cards
 
 
+#: A channel's live tab is a JSON grid like a category page's.
+CHANNEL_GRID = re.compile(r"<rum-videos-grid\b", re.I)
+#: Rumble's livestream_status: 0 finished, 1 waiting to start, 2 live.
+STATUS_WAITING = 1
+STATUS_LIVE = 2
+
+
+def parse_channel_streams(html: str) -> list[dict]:
+    """A channel's streams, including ones that have not started yet.
+
+    The live tab is the only place a scheduled stream shows up at all — the
+    live catalog cannot know about it, because it is not live — so this is what
+    makes catching a pre-stream possible.
+    """
+    grid = CHANNEL_GRID.search(html)
+    if not grid:
+        return []
+    script = html.find('<script type="application/json">', grid.start())
+    if script < 0:
+        return []
+    data = _extract_json_object(html, script)
+    streams = []
+    for item in (data or {}).get("items") or []:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        status = item.get("livestream_status")
+        if status not in (STATUS_WAITING, STATUS_LIVE):
+            continue
+        relative = item.get("relative_url") or item.get("url") or ""
+        streams.append(
+            {
+                "video_id": int(item["id"]),
+                "title": item.get("title") or "",
+                "url": item.get("url") or absolute_url(relative),
+                "slug": slug_from_url(relative) or "",
+                "livestream_status": status,
+                "is_live": status == STATUS_LIVE,
+                "waiting": status == STATUS_WAITING,
+                "watching_now": item.get("watching_now"),
+                "scheduled_on": item.get("scheduled_on"),
+            }
+        )
+    return streams
+
+
+def channel_streams(channel_url: str, opener=None) -> list[dict]:
+    """What a channel has live or lined up. One small request, whatever it has."""
+    base = str(channel_url or "").rstrip("/")
+    if not base:
+        return []
+    status, html = fetch_text(f"{base}/livestreams", opener)
+    if status != 200 or not html:
+        # Older channels may not have the tab; the channel page carries the
+        # same grid.
+        status, html = fetch_text(base, opener)
+        if status != 200 or not html:
+            return []
+    return parse_channel_streams(html)
+
+
 def parse_stream_page(html: str, url: str = "") -> dict:
     """What the recorder needs off a stream page: who it is and where it is filed."""
     page_url = (url or "").split("?")[0]

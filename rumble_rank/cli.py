@@ -12,7 +12,7 @@ import webbrowser
 
 from rumble_rank import APP_NAME, __version__
 from rumble_rank.history import default_dir
-from rumble_rank.recorder import RANK_EVERY
+from rumble_rank.recorder import CHANNEL_EVERY, CLIMATE_EVERY, RANK_EVERY
 from rumble_rank.server import (
     DEFAULT_HOST,
     DEFAULT_PORT,
@@ -78,6 +78,18 @@ def _parser() -> argparse.ArgumentParser:
         help="seconds between headless catalog walks (default: %(default)s)",
     )
     p.add_argument(
+        "--climate-every",
+        type=int,
+        default=_env_int("RUMBLE_RANK_CLIMATE_EVERY", CLIMATE_EVERY),
+        help="seconds between readings of the whole site (default: %(default)s)",
+    )
+    p.add_argument(
+        "--channel-every",
+        type=int,
+        default=_env_int("RUMBLE_RANK_CHANNEL_EVERY", CHANNEL_EVERY),
+        help="seconds between asking watched channels what is on (default: %(default)s)",
+    )
+    p.add_argument(
         "--watch",
         metavar="CHANNEL_URL",
         action="append",
@@ -135,6 +147,8 @@ def main(argv: list[str] | None = None) -> int:
             history_dir=args.history_dir,
             headless=args.headless,
             rank_every=args.rank_every,
+            climate_every=args.climate_every,
+            channel_every=args.channel_every,
         )
     except OSError as exc:
         if exc.errno == errno.EADDRINUSE:

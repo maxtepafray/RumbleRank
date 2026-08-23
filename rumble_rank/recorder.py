@@ -25,10 +25,20 @@ import time
 
 from rumble_rank import catalog
 
-#: How often to walk the catalog. A walk is many page fetches, so this is
-#: deliberately slower than the 30s viewer sampling; the page's own auto-refresh
-#: defaults to the same five minutes.
+#: How often to walk the catalog for a recording's rank. A walk is many page
+#: fetches, so this is deliberately slower than the 30s viewer sampling; the
+#: page's own auto-refresh defaults to the same five minutes.
 RANK_EVERY = 300
+#: How often to write down the state of the whole site. Far rarer than a rank:
+#: the field moves slowly, and this is the most expensive thing here when
+#: nothing is being recorded to piggyback on.
+CLIMATE_EVERY = 1800
+#: How often to ask a watched channel what it has on. One small request per
+#: channel, so it can be frequent — this is what catches a stream in the minutes
+#: before it starts.
+CHANNEL_EVERY = 120
+#: How often the loop wakes to see what is due.
+TICK = 15
 #: Give up on a stream that has not answered for this long — a stream that ended
 #: while the network was down should not be recorded forever.
 UNREACHABLE_GIVE_UP = 1800
@@ -46,6 +56,8 @@ class Recorder(threading.Thread):
         store,
         *,
         every: int = RANK_EVERY,
+        climate_every: int = CLIMATE_EVERY,
+        channel_every: int = CHANNEL_EVERY,
         sampler=None,
         climate_store=None,
         channels=None,
@@ -57,6 +69,8 @@ class Recorder(threading.Thread):
         super().__init__(daemon=True, name="recorder")
         self.store = store
         self.every = every
+        self.climate_every = climate_every
+        self.channel_every = channel_every
         self.sampler = sampler
         self.climate_store = climate_store
         self.channels = channels
@@ -75,6 +89,9 @@ class Recorder(threading.Thread):
         self.ranks = 0
         self.cycles = 0
         self.last_climate: dict | None = None
+        self.last_climate_at: float | None = None
+        self.last_channel_at: float | None = None
+        self.last_rank_cycle_at: float | None = None
         self.last_rank_at: float | None = None
         self.last_error: str | None = None
         self.finished_reason: str | None = None
@@ -207,9 +224,38 @@ class Recorder(threading.Thread):
             return None
         with self._lock:
             self._unreachable_since = None
-        if not live["is_live"]:
+
+        waiting = live.get("livestream_status") == catalog.STATUS_WAITING
+        if not live["is_live"] and not waiting:
             self.finish("ended", video_id)
             return None
+
+        # A stream that has not started yet is worth recording anyway: how many
+        # people are sitting in the pre-stream, and how that builds towards the
+        # moment it goes live. It has no rank — it is in no catalog — so this
+        # is all there is to record until it starts.
+        if waiting:
+            point = {
+                "t": self._clock(),
+                "v": live["viewers"],
+                "st": catalog.STATUS_WAITING,
+            }
+            if live.get("scheduled_on_ts"):
+                point["sc"] = live["scheduled_on_ts"]
+            stored = self.store.record(video_id, point)
+            if stored:
+                self.last_error = None
+            return stored
+
+        if stream.get("waiting"):
+            # It just started. Say so on the timeline: the wait is over and
+            # everything after this point means something different.
+            with self._lock:
+                held = self._streams.get(str(video_id))
+                if held is not None:
+                    held["waiting"] = False
+                    held["went_live_at"] = self._clock()
+            self.store.note(video_id, {"went_live_at": round(self._clock(), 1)})
 
         # Stamped at the end of the cycle, not the start: a catalog walk takes
         # the best part of a minute, and a rank belongs to the moment the field
@@ -288,64 +334,110 @@ class Recorder(threading.Thread):
             )
         return stored
 
-    def cycle(self) -> dict | None:
-        """One walk of the live catalog, put to every use there is for it.
+    def cycle(self, *, ranks: bool = True, weather: bool = False) -> dict | None:
+        """Rank what is being recorded, and take the weather if it is due.
 
-        The walk is the expensive part — dozens of page fetches — so climate,
-        watched channels and every recording's rank all come out of the same
-        one rather than each asking for its own.
+        The catalog walk is the expensive part — dozens of page fetches — so it
+        happens once and is used for both, and only when something actually
+        wants it.
         """
         self.cycles += 1
         recordings = self.recordings()
-        wants_walk = bool(recordings) or self.climate_store is not None or self.channels is not None
-        cards = self.walk.live_catalog() if wants_walk else None
+        # A stream that has not started has no rank: it is not in the catalog,
+        # because it is not live. Nothing to walk for.
+        needs_rank = ranks and any(not item.get("waiting") for item in recordings)
+        cards = self.walk.live_catalog() if (needs_rank or weather) else None
 
-        if cards and self.climate_store is not None:
+        if cards and weather:
             reading = self.walk.climate(cards, self._clock())
             self.climate_store.record_climate(reading)
             self.last_climate = reading
-
-        if cards and self.channels is not None:
-            self._pick_up_watched(cards)
+            self.last_climate_at = self._clock()
 
         primary_point = None
-        primary_id = str((self.tracking or {}).get("video_id") or "")
-        for stream in self.recordings():
-            point = self.rank_once(stream, cards)
-            if point and str(stream.get("video_id")) == primary_id:
-                primary_point = point
+        if ranks:
+            primary_id = str((self.tracking or {}).get("video_id") or "")
+            for stream in self.recordings():
+                point = self.rank_once(stream, cards)
+                if point and str(stream.get("video_id")) == primary_id:
+                    primary_point = point
+            self.last_rank_cycle_at = self._clock()
         return primary_point
 
-    def _pick_up_watched(self, cards: list[dict]) -> None:
-        """Start recording a watched channel that has gone live."""
-        already = {str(stream.get("video_id")) for stream in self.recordings()}
-        for found in self.channels.live_now(cards):
-            card = found["card"]
-            video_id = str(card.get("video_id"))
-            if video_id in already:
+    def poll_channels(self) -> list[dict]:
+        """Ask each watched channel what it has on, live or lined up.
+
+        One small request per channel, which is why this can run often — and it
+        is the only way to see a stream before it starts, since something that
+        has not gone live is in no catalog to be found in.
+        """
+        if self.channels is None:
+            return []
+        self.last_channel_at = self._clock()
+        started = []
+        already = {str(item.get("video_id")) for item in self.recordings()}
+        for channel in self.channels.all():
+            url = channel.get("url")
+            if not url:
                 continue
-            self.channels.seen(
-                found.get("url"), video_id, card.get("title"), card.get("channel_name")
-            )
-            self.add(
-                {
-                    "video_id": card.get("video_id"),
-                    "url": card.get("url"),
-                    "slug": card.get("slug"),
-                    "title": card.get("title") or found.get("name"),
-                    "channel": card.get("channel_name") or found.get("name"),
-                    "from_channel": found.get("url"),
-                }
-            )
-            already.add(video_id)
+            try:
+                found = self.walk.channel_streams(url)
+            except Exception as exc:  # noqa: BLE001 - one bad channel is not fatal
+                self.last_error = str(exc) or exc.__class__.__name__
+                continue
+            for stream in found:
+                video_id = str(stream["video_id"])
+                if video_id in already:
+                    continue
+                self.channels.seen(url, video_id, stream.get("title"), channel.get("name"))
+                self.add(
+                    {
+                        "video_id": stream["video_id"],
+                        "url": stream.get("url"),
+                        "slug": stream.get("slug"),
+                        "title": stream.get("title") or channel.get("name"),
+                        "channel": channel.get("name"),
+                        "channel_url": url,
+                        "from_channel": url,
+                        # Recorded before it begins: the wait is worth having.
+                        "waiting": stream.get("waiting", False),
+                        "scheduled_on": stream.get("scheduled_on"),
+                    }
+                )
+                already.add(video_id)
+                started.append(stream)
+        return started
 
     def run(self) -> None:
+        """Wake often, do only what is due.
+
+        Three jobs on three clocks: channels are cheap and frequent, ranks are
+        expensive and periodic, the weather is expensive and rare.
+        """
         while not self._stop.is_set():
-            self._wake.wait(self.every)
+            # Never sleep past the soonest thing due — which also lets a test
+            # run the whole machine on cadences measured in milliseconds.
+            nap = min(TICK, self.every, self.channel_every, self.climate_every)
+            woken = self._wake.wait(max(0.01, nap))
             self._wake.clear()
             if self._stop.is_set():
                 return
+            now = self._clock()
             try:
-                self.cycle()
+                if self.channels is not None and (
+                    self.last_channel_at is None
+                    or now - self.last_channel_at >= self.channel_every
+                ):
+                    self.poll_channels()
+                weather_due = self.climate_store is not None and (
+                    self.last_climate_at is None
+                    or now - self.last_climate_at >= self.climate_every
+                )
+                ranks_due = woken or (
+                    self.last_rank_cycle_at is None
+                    or now - self.last_rank_cycle_at >= self.every
+                )
+                if ranks_due or weather_due:
+                    self.cycle(ranks=ranks_due, weather=weather_due)
             except Exception as exc:  # noqa: BLE001 - a bad cycle must not end the thread
                 self.last_error = str(exc) or exc.__class__.__name__

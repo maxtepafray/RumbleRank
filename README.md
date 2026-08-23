@@ -377,10 +377,12 @@ curl -s http://127.0.0.1:8765/api/recording
   given half an hour before being given up on — silence is not the same as over.
 - **It resumes on startup.** A reboot or an update picks the newest recording
   back up if that stream is still live, so a 24/7 channel keeps one timeline.
-- **Rank costs a catalog walk**, so it runs on its own slower cadence —
-  `--rank-every` seconds, five minutes by default, against the 30-second viewer
-  sampling. `--no-headless` turns the whole thing off and leaves ranking to the
-  browser.
+- **Three jobs, three clocks.** Asking a watched channel what it has on is one
+  small request, so it happens often (`--channel-every`, two minutes). A rank
+  costs a catalog walk, so it is slower (`--rank-every`, five minutes). A reading
+  of the whole site is the same walk and the field moves slowly, so it is rarer
+  still (`--climate-every`, thirty minutes). `--no-headless` turns the lot off
+  and leaves ranking to the browser.
 
 The parsing this needs now exists twice: in `web/app.js` for the page and in
 `rumble_rank/catalog.py` for the server. That is the price of recording with
@@ -404,8 +406,10 @@ worth seeing plainly: in a typical reading, ~800 streams are live, ~40% of them
 have nobody watching, the median stream has one viewer, and the biggest has
 thousands.
 
-The climate costs nothing extra: it is arithmetic over a walk that was happening
-anyway, kept in its own series beside the recordings.
+A reading is arithmetic over a walk, so when something is being recorded it is
+nearly free — but the walk itself is dozens of page fetches, so readings are
+taken rarely (`--climate-every`, thirty minutes by default). The field moves
+slowly enough that this loses nothing.
 
 ### Watched channels
 
@@ -417,11 +421,19 @@ python3 -m rumble_rank --watch https://rumble.com/c/SomeChannel
 curl -s http://127.0.0.1:8765/api/channels
 ```
 
-This costs nothing per channel either. Every card in the catalog walk says which
-channel it belongs to, so a watched channel is spotted in the walk already being
-made — no polling of channel pages, no request per channel, however many you
-watch. Several streams can record at once; the 30-second viewer sampling and the
-chat watcher stay with the one you are ranking, since they can only follow one.
+Each channel is asked directly — one small request to its live tab — rather than
+waiting for a stream to turn up in a catalog walk. That is cheaper than walking
+the catalog, and it sees something the catalog cannot: **a stream that has not
+started yet.**
+
+A scheduled stream appears on its channel before it goes live, so recording can
+begin during the pre-stream: how many people are waiting, how that builds, and
+the moment the wait ends. The timeline marks that moment, and the caption says
+how long the pre-stream ran and how many were there at its peak. `POST
+/api/record` and `--record` will take a stream that has not started, too.
+
+Several streams record at once; the 30-second viewer sampling and the chat
+watcher stay with the one you are ranking, since they can only follow one.
 
 ### Which browser it says it is
 

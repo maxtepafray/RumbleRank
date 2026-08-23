@@ -59,8 +59,19 @@ class FakeCatalog:
         self.category_field = category_field if category_field is not None else [
             {"video_id": 9, "watching_now": 80}
         ]
-        self.calls = {"watching": 0, "page": 0, "live": 0, "category": []}
+        self.calls = {"watching": 0, "page": 0, "live": 0, "category": [], "channel": []}
         self.reachable = True
+        #: What each channel has on: live, and waiting to start.
+        self.channel_has = {
+            "https://rumble.com/c/Watched": [
+                {"video_id": 7, "title": "Live now", "url": "https://rumble.com/v7.html",
+                 "slug": "v7", "livestream_status": 2, "is_live": True, "waiting": False,
+                 "watching_now": 120, "scheduled_on": None},
+                {"video_id": 8, "title": "Starting soon", "url": "https://rumble.com/v8.html",
+                 "slug": "v8", "livestream_status": 1, "is_live": False, "waiting": True,
+                 "watching_now": 3, "scheduled_on": "2026-08-23T02:00:00+00:00"},
+            ]
+        }
 
     def watching_now(self, video_id, opener=None):
         self.calls["watching"] += 1
@@ -90,6 +101,10 @@ class FakeCatalog:
     def category_catalog(self, slug, opener=None, pause=0):
         self.calls["category"].append(slug)
         return list(self.category_field)
+
+    def channel_streams(self, channel_url, opener=None):
+        self.calls["channel"].append(channel_url)
+        return list(self.channel_has.get(channel_url, []))
 
     def rank_in(self, cards, video_id, viewers):
         from rumble_rank import catalog
@@ -270,7 +285,7 @@ watch = Channels(TMP / "cycle-channels.json")
 counting = CountingCatalog(CARDS, viewers=40)
 rec8 = Recorder(s8, walker=counting, climate_store=weather, channels=watch, clock=lambda: NOW)
 rec8.track(STREAM)
-rec8.cycle()
+rec8.cycle(weather=True)
 ok("the catalog is walked once a cycle", counting.calls["live"] == 1, counting.calls)
 ok("...and the climate written from it", len(weather.series_climate()) == 1)
 reading = weather.series_climate()[0]
@@ -279,24 +294,37 @@ ok("...and how it is spread", reading["mx"] == 900 and reading["b"], reading)
 ok("the recording still gets its rank", len(s8.series(STREAM["video_id"])) == 1,
    s8.series(STREAM["video_id"]))
 
-# --- watched channels record themselves ------------------------------------------
+# The weather is expensive and slow-moving, so a plain cycle leaves it alone.
+counting.calls["live"] = 0
+rec8.cycle()
+ok("a plain cycle does not take the weather", len(weather.series_climate()) == 1,
+   len(weather.series_climate()))
+
+# --- watched channels ask the channel, not the catalog ----------------------------
+# One small request per channel, and it is the only way to see a stream that has
+# not started: something not yet live is in no catalog to be found in.
 
 watch.add("https://rumble.com/c/Watched")
 counting.calls["live"] = 0
-rec8.cycle()
+rec8.poll_channels()
 recorded = {str(r["video_id"]) for r in rec8.recordings()}
-ok("a watched channel going live is picked up", "7" in recorded, recorded)
-ok("...off the same single walk", counting.calls["live"] == 1, counting.calls)
-ok("...and noted on the channel", watch.all()[0].get("last_video_id") == "7", watch.all())
-ok("...matched despite the tracking parameter on the card",
+ok("a watched channel's live stream is picked up", "7" in recorded, recorded)
+ok("...without walking the catalog at all", counting.calls["live"] == 0, counting.calls)
+ok("...by asking the channel instead",
+   counting.calls["channel"] == ["https://rumble.com/c/Watched"], counting.calls["channel"])
+ok("...and noted on the channel", watch.all()[0].get("last_video_id") in ("7", "8"), watch.all())
+ok("...marked as coming from it",
    any(r.get("from_channel") == "https://rumble.com/c/Watched" for r in rec8.recordings()),
    rec8.recordings())
 ok("a stream already being recorded is not picked up twice",
    len([r for r in rec8.recordings() if str(r["video_id"]) == "443991722"]) == 1)
+ok("a stream that has not started is picked up too",
+   any(str(r["video_id"]) == "8" and r.get("waiting") for r in rec8.recordings()),
+   rec8.recordings())
 
 watch.add("https://rumble.com/c/NotStreaming")
-rec8.cycle()
-ok("a channel that is not live starts nothing",
+rec8.poll_channels()
+ok("a channel with nothing on starts nothing",
    all(r.get("from_channel") != "https://rumble.com/c/NotStreaming" for r in rec8.recordings()),
    rec8.recordings())
 
@@ -328,6 +356,59 @@ rec10.finish("ended", STREAM["video_id"])
 ok("finishing the primary promotes another", str((rec10.tracking or {}).get("video_id")) == "5",
    rec10.tracking)
 ok("...and it keeps recording", len(rec10.recordings()) == 1)
+
+
+# --- a stream recorded before it starts -------------------------------------------
+# The wait is worth measuring: how many people are sitting in the pre-stream, and
+# the moment it turns into a real one.
+
+class WaitingCatalog(FakeCatalog):
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.status = 1  # waiting
+
+    def watching_now(self, video_id, opener=None):
+        self.calls["watching"] += 1
+        return {
+            "video_id": int(video_id),
+            "viewers": self.viewers,
+            "livestream_status": self.status,
+            "is_live": self.status == 2,
+            "streamed_on_ts": NOW - 60 if self.status == 2 else None,
+            "scheduled_on_ts": NOW + 600,
+        }
+
+
+s11 = store("prestream")
+pre = WaitingCatalog(viewers=12)
+rec11 = Recorder(s11, walker=pre, clock=lambda: NOW)
+rec11.track({**STREAM, "waiting": True})
+point = rec11.rank_once()
+ok("a waiting stream is recorded", point is not None, point)
+ok("...with who is waiting", point["v"] == 12, point)
+ok("...marked as not started", point["st"] == 1, point)
+ok("...and when it is due", point["sc"] == NOW + 600, point)
+ok("...and is not ranked", "r" not in point, point)
+ok("...so the catalog is left alone", pre.calls["live"] == 0, pre.calls)
+ok("a waiting stream is not treated as ended", rec11.tracking is not None)
+
+pre.status = 2  # it starts
+point = rec11.rank_once()
+# 12 viewers sits behind both streams in the fake field, so #3 of 3.
+ok("once live it ranks normally", point.get("r") == 3 and point.get("n") == 3, point)
+ok("...and is no longer marked waiting", "st" not in point, point)
+ok("...with the moment it started written down",
+   s11.meta(STREAM["video_id"]).get("went_live_at") == NOW, s11.meta(STREAM["video_id"]))
+ok("...and the stream no longer waiting", rec11.tracking.get("waiting") is False, rec11.tracking)
+
+# A cycle skips the walk entirely when everything it holds is still waiting.
+s12 = store("all-waiting")
+pre2 = WaitingCatalog(viewers=4)
+rec12 = Recorder(s12, walker=pre2, clock=lambda: NOW)
+rec12.track({**STREAM, "waiting": True})
+rec12.cycle()
+ok("a cycle of nothing-but-waiting walks nothing", pre2.calls["live"] == 0, pre2.calls)
+ok("...but still records the wait", len(s12.series(STREAM["video_id"])) == 1)
 
 print()
 print("FAILED" if FAILURES else "all passed")
