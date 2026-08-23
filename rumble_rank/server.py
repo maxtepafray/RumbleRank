@@ -117,9 +117,12 @@ def _record_snapshot(payload: dict) -> None:
     if video_id is None:
         return
     cats = {}
+    primary = None
     for cat in payload.get("category_ranks") or []:
         if cat.get("slug") and cat.get("rank") is not None:
             cats[cat["slug"]] = cat["rank"]
+            if cat.get("role") == "primary":
+                primary = cat["slug"]
     watching = payload.get("watching") or {}
     chat = _chat_stats(payload.get("viewers")) or {}
     # A watcher that has not connected yet reports zeros; recording those would
@@ -141,6 +144,9 @@ def _record_snapshot(payload: dict) -> None:
             # still say how far into the run each point is.
             "s": watching.get("streamed_on_ts"),
             "cr": cats,
+            # Which of those is the broad category rather than the game, so a
+            # timeline can tell "Gaming" from whatever is being played.
+            "cp": primary,
         },
     )
 

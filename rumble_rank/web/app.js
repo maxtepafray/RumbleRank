@@ -1140,7 +1140,83 @@
   const CATEGORY_COLORS = ["#ff5d6e", "#a6da95", "#91d7e3", "#f5bde6"];
   const HISTORY_DEFAULT = ["v", "r"];
 
-  function metricValue(point, key) {
+  /* A stream carries a broad category and, for gaming, whatever it is playing
+   * right now. Splitting the second one into a line per game gave a chart full
+   * of stubs, so it becomes one line — the rank in whichever game is on at that
+   * moment — and the switch markers explain the jumps.
+   *
+   * Which slug is which comes from the snapshot (`cp`); histories recorded
+   * before that fall back to the stream's current primary, then to whichever
+   * slug turns up in the most points, since a game comes and goes while the
+   * category stays. */
+  function categoryContext(points, categoryLabels, currentPrimary) {
+    const counts = Object.create(null);
+    for (const point of points || []) {
+      for (const slug of Object.keys(point.cr || {})) {
+        counts[slug] = (counts[slug] || 0) + 1;
+      }
+    }
+    const byFrequency = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
+
+    function primaryOf(point) {
+      const cats = point.cr;
+      if (!cats) return null;
+      if (point.cp && cats[point.cp] != null) return point.cp;
+      if (currentPrimary && cats[currentPrimary] != null) return currentPrimary;
+      for (const slug of byFrequency) if (cats[slug] != null) return slug;
+      return null;
+    }
+
+    function gameOf(point) {
+      const cats = point.cr;
+      if (!cats) return null;
+      const primary = primaryOf(point);
+      const rest = Object.keys(cats).filter((slug) => slug !== primary);
+      return rest.length ? rest[0] : null;
+    }
+
+    return {
+      primaryOf,
+      gameOf,
+      /* The broad category's own name, for labelling its line. */
+      primaryLabel() {
+        for (const point of points || []) {
+          const slug = primaryOf(point);
+          if (slug) return prettyCategory(slug, categoryLabels);
+        }
+        return "Category";
+      },
+      gameLabel(point) {
+        const slug = gameOf(point);
+        return slug ? prettyCategory(slug, categoryLabels) : null;
+      },
+      hasPrimary: (points || []).some((p) => primaryOf(p)),
+      hasGame: (points || []).some((p) => gameOf(p)),
+    };
+  }
+
+  // Words a title leaves in lower case — "Sea of Stars", not "Sea Of Stars".
+  const SMALL_WORDS = ["of", "the", "a", "an", "and", "or", "in", "on", "at", "to", "vs"];
+
+  function prettyCategory(slug, categoryLabels) {
+    const known = categoryLabels && categoryLabels[slug];
+    if (known) return known;
+    return String(slug)
+      .split("-")
+      .map((word, i) => {
+        if (!word) return word;
+        if (i && SMALL_WORDS.indexOf(word) >= 0) return word;
+        return word[0].toUpperCase() + word.slice(1);
+      })
+      .join(" ");
+  }
+
+  function metricValue(point, key, context) {
+    if (key === "cr:primary" || key === "cr:game") {
+      if (!point.cr || !context) return undefined;
+      const slug = key === "cr:primary" ? context.primaryOf(point) : context.gameOf(point);
+      return slug ? point.cr[slug] : undefined;
+    }
     if (key.indexOf("cr:") === 0) {
       const slug = key.slice(3);
       return point.cr ? point.cr[slug] : undefined;
@@ -1156,26 +1232,28 @@
   }
 
   /** Every metric the series actually carries, category ranks included. */
-  function availableMetrics(points, categoryLabels) {
+  function availableMetrics(points, categoryLabels, context) {
     const out = [];
     for (const meta of HISTORY_METRICS) {
       if (points.some((p) => p[meta.key] != null)) out.push(meta);
     }
-    const slugs = [];
-    for (const point of points) {
-      for (const slug of Object.keys(point.cr || {})) {
-        if (slugs.indexOf(slug) < 0) slugs.push(slug);
-      }
-    }
-    slugs.forEach((slug, i) => {
-      const named = (categoryLabels && categoryLabels[slug]) || slug;
+    const ctx = context || categoryContext(points, categoryLabels);
+    if (ctx.hasPrimary) {
       out.push({
-        key: `cr:${slug}`,
-        label: `${named} rank`,
-        color: CATEGORY_COLORS[i % CATEGORY_COLORS.length],
+        key: "cr:primary",
+        label: `${ctx.primaryLabel()} rank`,
+        color: CATEGORY_COLORS[0],
         invert: true,
       });
-    });
+    }
+    if (ctx.hasGame) {
+      out.push({
+        key: "cr:game",
+        label: "Game rank",
+        color: CATEGORY_COLORS[1],
+        invert: true,
+      });
+    }
     return out;
   }
 
@@ -1186,14 +1264,9 @@
    * more precisely than the ranks either side of it. */
   function categorySwitches(points, categoryLabels) {
     /* The payload only knows the categories the stream is in now, so a game it
-     * has since left has no label to look up — tidy the slug instead of
-     * printing "atelier-ryza" at someone. */
-    const name = (slug) =>
-      (categoryLabels && categoryLabels[slug]) ||
-      String(slug)
-        .split("-")
-        .map((word) => (word ? word[0].toUpperCase() + word.slice(1) : word))
-        .join(" ");
+     * has since left has no label to look up — prettyCategory tidies the slug
+     * instead of printing "atelier-ryza" at someone. */
+    const name = (slug) => prettyCategory(slug, categoryLabels);
     const out = [];
     let previous = null;
     for (const point of points || []) {
@@ -1272,8 +1345,9 @@
    * down the left. A metric alone on its side gets a full labelled axis; when
    * several share one, each prints its own range in its own colour, because
    * viewers in the thousands and engagement near 2% have no common ruler. */
-  function historyModel(points, enabled, categoryLabels, scales) {
+  function historyModel(points, enabled, categoryLabels, scales, currentPrimary) {
     const scale = Object.assign({}, HISTORY_SCALE_DEFAULT, scales || {});
+    const context = categoryContext(points, categoryLabels, currentPrimary);
     const W = 720;
     const H = 240;
     /* Events get a rail of their own above the plot. Inside it, their labels
@@ -1287,15 +1361,25 @@
     const t1 = points.length ? points[points.length - 1].t : 1;
     const span = Math.max(1, t1 - t0);
     const wanted = enabled && enabled.length ? enabled : HISTORY_DEFAULT;
-    const metrics = availableMetrics(points, categoryLabels).filter(
-      (m) => wanted.indexOf(m.key) >= 0
-    );
+    const offered = availableMetrics(points, categoryLabels, context);
+    let metrics = offered.filter((m) => wanted.indexOf(m.key) >= 0);
+    /* A choice saved before the category metrics were merged names lines that
+     * no longer exist; fall back rather than draw an empty box — to the usual
+     * pair, or to whatever this series does carry. */
+    if (!metrics.length) {
+      metrics = offered.filter((m) => HISTORY_DEFAULT.indexOf(m.key) >= 0);
+      if (!metrics.length && offered.length) metrics = [offered[0]];
+    }
 
     const lines = metrics.map((meta) => {
       const pts = [];
       for (const point of points) {
-        const value = metricValue(point, meta.key);
-        if (value != null) pts.push({ t: point.t, value });
+        const value = metricValue(point, meta.key, context);
+        if (value == null) continue;
+        /* The game line spans many games, so each reading remembers which one —
+         * the tooltip needs it even when the cursor lands between ranks. */
+        const note = meta.key === "cr:game" ? context.gameLabel(point) : null;
+        pts.push(note ? { t: point.t, value, note } : { t: point.t, value });
       }
       const values = pts.map((p) => p.value);
       return {
@@ -1490,6 +1574,7 @@
       t1,
       span,
       lines,
+      context,
       switches: events,
       events: railEvents,
       headH,
@@ -1521,8 +1606,8 @@
    * chart carries the numbers for the metrics drawn against it, in their own
    * colours. The guide and markers are drawn hidden — the hover handler moves
    * them. */
-  function historySvg(points, startedAt, enabled, categoryLabels, scales) {
-    const m = historyModel(points, enabled, categoryLabels, scales);
+  function historySvg(points, startedAt, enabled, categoryLabels, scales, currentPrimary) {
+    const m = historyModel(points, enabled, categoryLabels, scales, currentPrimary);
     const { pad, plotH, plotW, W, H } = m;
     const right = W - pad.r;
     const floor = pad.t + plotH;
@@ -2558,7 +2643,11 @@
       const host = $("historyMetricList");
       const picker = $("historyMetrics");
       if (!host || !picker) return;
-      const available = availableMetrics(points, categoryLabels());
+      const available = availableMetrics(
+        points,
+        categoryLabels(),
+        categoryContext(points, categoryLabels(), currentPrimarySlug())
+      );
       if (!available.length) {
         picker.hidden = true;
         return;
@@ -2645,6 +2734,12 @@
       return out;
     }
 
+    function currentPrimarySlug() {
+      const cats = (lastPayload && lastPayload.category_ranks) || [];
+      const primary = cats.find((cat) => cat.role === "primary");
+      return (primary && primary.slug) || null;
+    }
+
     function historyStart(series) {
       const fromServer = series && series.started_at;
       if (fromServer) return fromServer;
@@ -2706,7 +2801,8 @@
         startedAt,
         enabledMetrics(),
         categoryLabels(),
-        historyScales()
+        historyScales(),
+        currentPrimarySlug()
       );
       wireHistoryHover(chart, points, startedAt);
       const viewers = points.filter((p) => p.v != null);
@@ -2747,7 +2843,13 @@
       const svg = chart.querySelector(".hchart");
       const tip = chart.querySelector(".htip");
       if (!svg || !tip || points.length < 2) return;
-      const model = historyModel(points, enabledMetrics(), categoryLabels(), historyScales());
+      const model = historyModel(
+        points,
+        enabledMetrics(),
+        categoryLabels(),
+        historyScales(),
+        currentPrimarySlug()
+      );
       const guide = svg.querySelector(".hguide");
       const marks = [...svg.querySelectorAll(".hmark")];
 
@@ -2822,16 +2924,25 @@
       const rows = [];
       for (const line of model.lines) {
         if (!line.pts.length) continue;
-        const here = metricValue(point, line.meta.key);
+        const here = metricValue(point, line.meta.key, model.context);
         if (here != null) {
+          /* The game line is one line across many games, so say which. */
+          const named =
+            line.meta.key === "cr:game" ? model.context.gameLabel(point) : null;
           const of = line.meta.key === "r" && point.n ? ` of ${fmt(point.n)}` : "";
-          rows.push([line.meta.label, `${formatMetric(line.meta, here)}${of}`]);
+          rows.push([
+            line.meta.label,
+            `${formatMetric(line.meta, here)}${of}${named ? ` (${named})` : ""}`,
+          ]);
           continue;
         }
         const i = nearestIndex(line.pts, point.t);
         if (i < 0) continue;
         const near = line.pts[i];
-        rows.push([line.meta.label, `${formatMetric(line.meta, near.value)} (${clockAt(near.t)})`]);
+        rows.push([
+          line.meta.label,
+          `${formatMetric(line.meta, near.value)}${near.note ? ` (${near.note})` : ""} (${clockAt(near.t)})`,
+        ]);
       }
       /* Which switch the cursor is sitting after, when there was one. */
       const switched = model.switches || [];
@@ -3195,6 +3306,7 @@
     historySvg,
     historyModel,
     availableMetrics,
+    categoryContext,
     categorySwitches,
     logTicks,
     logBound,

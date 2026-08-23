@@ -180,7 +180,7 @@ class HistoryStore:
         if not key:
             return None
         entry = {"t": round(point.get("t") or _now(), 1)}
-        for name in ("v", "r", "n", "e", "c", "m", "l", "s"):
+        for name in ("v", "r", "n", "e", "c", "m", "l", "s", "cp"):
             value = point.get(name)
             if value is not None:
                 entry[name] = value

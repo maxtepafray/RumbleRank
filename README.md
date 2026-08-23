@@ -240,7 +240,10 @@ point can be read as a wall-clock time *and* as a position in the run. The chart
 labels its time axis both ways, and the tooltip says "6:22:30 PM · 2h 15m in".
 
 **Metrics ▾** picks what the chart draws — watching, global rank, chatters,
-engagement, messages per minute, likes, and a line per category rank. Only
+engagement, messages per minute, likes, the broad category's rank, and **one
+game-rank line** that follows whatever is being played rather than starting a
+new stub every time the stream swaps games (the switch markers say where it
+changed, and the tooltip names the game). Only
 metrics the timeline actually carries are offered, and the choice is remembered.
 Metrics of a kind share a side. Ranks read down the right against **one shared
 logarithmic scale anchored at #1**, so they can be compared with each other and

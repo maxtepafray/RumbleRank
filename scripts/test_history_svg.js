@@ -112,7 +112,7 @@ const rich = [
 ];
 
 const keys = availableMetrics(rich).map((m) => m.key);
-ok("offers every metric the series carries", keys.join(",") === "v,r,c,e,m,l,cr:news", keys);
+ok("offers every metric the series carries", keys.join(",") === "v,r,c,e,m,l,cr:primary", keys);
 ok("offers nothing the series lacks", availableMetrics([{ t: T, v: 1 }]).map((m) => m.key).join(",") === "v");
 
 const three = historySvg(rich, null, ["v", "c", "e"]);
@@ -122,9 +122,9 @@ ok("legend names the chosen metrics", three.includes("Chatters") && three.includ
 ok("legend says the shared side keeps separate scales", three.includes("each line keeps its own scale"));
 // --- sides, and a number for every metric ------------------------------------
 
-const mixed = historyModel(rich, ["v", "c", "r", "cr:news"]);
+const mixed = historyModel(rich, ["v", "c", "r", "cr:primary"]);
 ok("counts go left", mixed.lines.filter((l) => l.side === "left").map((l) => l.meta.key).join(",") === "v,c");
-ok("ranks go right", mixed.lines.filter((l) => l.side === "right").map((l) => l.meta.key).join(",") === "r,cr:news");
+ok("ranks go right", mixed.lines.filter((l) => l.side === "right").map((l) => l.meta.key).join(",") === "r,cr:primary");
 ok("every count gets its own coloured numbers",
    new Set(mixed.axisLabels.filter((l) => l.side === "left").map((l) => l.color)).size === 2,
    mixed.axisLabels.filter((l) => l.side === "left").map((l) => l.text + l.color));
@@ -159,10 +159,52 @@ ok("unanchored, a flat rank is centred",
 ok("...and still gets its number", stuckFit.axisLabels.map((l) => l.text).join(",") === "#4",
    stuckFit.axisLabels);
 
-// Category ranks are named from the payload when it knows the label.
-const named = historySvg(rich, null, ["cr:news"], { news: "News" });
-ok("category ranks use the label, not the slug", named.includes("News rank") && !named.includes("news rank"));
-ok("...falling back to the slug", historySvg(rich, null, ["cr:news"]).includes("news rank"));
+// The broad category line is named from the payload when it knows the label.
+const named = historySvg(rich, null, ["cr:primary"], { news: "News" });
+ok("the category line uses the label, not the slug", named.includes("News rank") && !named.includes("news rank"));
+ok("...tidying the slug when unnamed", historySvg(rich, null, ["cr:primary"]).includes("News rank"));
+
+// --- one line for the game, whichever game it is -----------------------------
+
+const GAMES = { gaming: "Gaming", "sea-of-stars": "Sea of Stars", "atelier-ryza": "Atelier Ryza" };
+const played = [
+  { t: T, cr: { gaming: 5, "sea-of-stars": 2 }, cp: "gaming" },
+  { t: T + 60, cr: { gaming: 4, "sea-of-stars": 1 }, cp: "gaming" },
+  { t: T + 120, cr: { gaming: 4, "atelier-ryza": 3 }, cp: "gaming" },
+  { t: T + 180, cr: { gaming: 3, "atelier-ryza": 2 }, cp: "gaming" },
+];
+const merged = availableMetrics(played, GAMES).map((m) => `${m.key}:${m.label}`);
+ok("games merge into one metric, not one per game",
+   merged.join(",") === "cr:primary:Gaming rank,cr:game:Game rank", merged);
+
+const gameLine = historyModel(played, ["cr:game"], GAMES).lines[0];
+ok("the game line runs across both games", gameLine.pts.map((p) => p.value).join(",") === "2,1,3,2",
+   gameLine.pts.map((p) => p.value));
+ok("the broad category keeps its own line",
+   historyModel(played, ["cr:primary"], GAMES).lines[0].pts.map((p) => p.value).join(",") === "5,4,4,3");
+
+const ctx = g.RumbleRank.categoryContext(played, GAMES);
+ok("the game is named per point", ctx.gameLabel(played[0]) === "Sea of Stars" && ctx.gameLabel(played[3]) === "Atelier Ryza");
+ok("a title keeps its small words down",
+   g.RumbleRank.categoryContext([{ cr: { gaming: 1, "the-legend-of-zelda": 2 }, cp: "gaming" }], {})
+     .gameLabel({ cr: { gaming: 1, "the-legend-of-zelda": 2 }, cp: "gaming" }) === "The Legend of Zelda");
+ok("each game reading remembers its game",
+   historyModel(played, ["cr:game"], GAMES).lines[0].pts.map((p) => p.note).join(",") ===
+     "Sea of Stars,Sea of Stars,Atelier Ryza,Atelier Ryza",
+   historyModel(played, ["cr:game"], GAMES).lines[0].pts.map((p) => p.note));
+
+// Histories recorded before cp existed still have to split correctly.
+const legacy = played.map((p) => ({ t: p.t, cr: p.cr }));
+const legacyCtx = g.RumbleRank.categoryContext(legacy, GAMES, "gaming");
+ok("the stream's current primary rescues an old history",
+   legacyCtx.primaryOf(legacy[2]) === "gaming" && legacyCtx.gameOf(legacy[2]) === "atelier-ryza");
+const blindCtx = g.RumbleRank.categoryContext(legacy, GAMES);
+ok("failing that, the slug present throughout is the category",
+   blindCtx.primaryOf(legacy[2]) === "gaming" && blindCtx.gameOf(legacy[2]) === "atelier-ryza");
+
+ok("a selection naming metrics that no longer exist falls back",
+   historyModel(played, ["cr:sea-of-stars", "cr:atelier-ryza"], GAMES).lines.length > 0,
+   historyModel(played, ["cr:sea-of-stars"], GAMES).lines.map((l) => l.meta.key));
 
 // Dots stop once they would merge into a caterpillar.
 const many = [];
@@ -185,9 +227,9 @@ ok("...and gets labelled gridlines", historySvg(rich, null, ["c"]).includes("ha-
 ok("no rank chosen means nothing on the right",
    historyModel(rich, ["c"]).axisLabels.every((l) => l.side === "left"));
 
-const catOnly = historyModel(rich, ["cr:news"]);
+const catOnly = historyModel(rich, ["cr:primary"]);
 ok("a category rank is invertible like the global one", catOnly.lines[0].meta.invert === true);
-ok("category ranks draw", historySvg(rich, null, ["cr:news"]).includes("hs-dot"));
+ok("category ranks draw", historySvg(rich, null, ["cr:primary"]).includes("hs-dot"));
 
 const flatChat = historyModel([{ t: T, c: 5 }, { t: T + 30, c: 5 }], ["c", "m"]);
 ok("a flat overlay does not divide by zero", !Number.isNaN(flatChat.lines[0].y(5)));
@@ -324,10 +366,13 @@ ok("log ticks keep both ends", logTicks(1, 47)[0] === 1 && logTicks(1, 47).slice
 ok("log bound rounds up to 1/2/5", [logBound(3), logBound(41), logBound(300), logBound(664)].join(",") === "5,50,500,1000",
    [logBound(3), logBound(41), logBound(300), logBound(664)]);
 
-// Overlay ranks follow the same rule.
+// A second rank line follows the same rule.
 const twoRanks = historyModel(
-  [{ t: T, r: 2, cr: { games: 1 } }, { t: T + 30, r: 64, cr: { games: 8 } }],
-  ["r", "cr:games"]
+  [
+    { t: T, r: 2, cr: { gaming: 1, "sea-of-stars": 1 }, cp: "gaming" },
+    { t: T + 30, r: 64, cr: { gaming: 8, "sea-of-stars": 4 }, cp: "gaming" },
+  ],
+  ["r", "cr:primary"]
 );
 const overlay = twoRanks.lines[1];
 const oDepth = (v) => (overlay.y(v) - twoRanks.pad.t) / twoRanks.plotH;
