@@ -397,6 +397,11 @@ class Message:
 
 def session_address() -> str | None:
     """Where the session bus is listening, as the environment describes it."""
+    if os.name == "nt":
+        # There is no session bus on Windows, and the guess below would call
+        # os.getuid, which does not exist there. The tray on that platform is
+        # somebody else's problem entirely — see wintray.py.
+        return None
     address = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
     if address:
         for part in address.split(";"):

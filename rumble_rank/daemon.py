@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import os
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 APP_ID = "rumble-rank"
+WINDOWS = os.name == "nt"
 #: How long to wait for a polite shutdown before insisting.
 STOP_GRACE = 10.0
 
@@ -31,8 +33,25 @@ def _xdg(name: str, fallback: str) -> Path:
     return Path(value) if value else Path.home() / fallback
 
 
+def windows_dir() -> Path:
+    """%LOCALAPPDATA%\\RumbleRank, where a Windows program keeps its state.
+
+    Not %APPDATA%: that roams to a domain server at login, and a log file and a
+    pid number are facts about this machine only.
+    """
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+    return (Path(base) if base else Path.home() / "AppData" / "Local") / "RumbleRank"
+
+
 def runtime_dir() -> Path:
-    """Where the pid file goes: cleared on logout, which is what we want."""
+    """Where the pid file goes: cleared on logout, which is what we want.
+
+    Windows has no such directory, so there the state directory does both jobs
+    and a pid file outlives the reboot that made it meaningless — which is why
+    the identity check below cannot be "does this pid exist".
+    """
+    if WINDOWS:
+        return windows_dir()
     base = os.environ.get("XDG_RUNTIME_DIR")
     return Path(base) if base else _xdg("XDG_STATE_HOME", ".local/state") / APP_ID
 
@@ -42,10 +61,21 @@ def pid_file() -> Path:
 
 
 def log_file() -> Path:
+    if WINDOWS:
+        return windows_dir() / f"{APP_ID}.log"
     return _xdg("XDG_STATE_HOME", ".local/state") / APP_ID / f"{APP_ID}.log"
 
 
+#: Where Windows keeps per-user login entries. A registry value, not a file.
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_VALUE = "RumbleRank"
+
+
 def autostart_file() -> Path:
+    """Where the login entry lives, for saying so. On Windows it is a registry
+    value and this path is a label, not something to open."""
+    if WINDOWS:
+        return Path(f"HKCU\\{RUN_KEY}\\{RUN_VALUE}")
     return _xdg("XDG_CONFIG_HOME", ".config") / "autostart" / f"{APP_ID}.desktop"
 
 
@@ -58,43 +88,140 @@ def _cmdline(pid: int) -> str:
     return raw.replace(b"\0", b" ").decode("utf-8", "replace").strip()
 
 
-def is_ours(pid: int, marker: str = "rumble_rank") -> bool:
+def start_time(pid: int) -> int | None:
+    """When this pid started, in whatever units the platform counts.
+
+    The number means nothing on its own and is never compared across machines
+    or reboots — only against the value recorded when the pid file was written.
+    Two processes can share a pid over a machine's life; they cannot share a pid
+    *and* a start time.
+    """
+    if WINDOWS:
+        return _windows_start_time(pid)
+    try:
+        # Field 22 of /proc/<pid>/stat, in clock ticks since boot. The comm
+        # field is parenthesised and may itself contain spaces and brackets, so
+        # the split has to start after the last ')' rather than at the first.
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        fields = raw[raw.rindex(")") + 2 :].split()
+        return int(fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _windows_start_time(pid: int) -> int | None:
+    """The process's creation time, as a Windows FILETIME."""
+    import ctypes
+    from ctypes import wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        created = wintypes.FILETIME()
+        rest = (wintypes.FILETIME * 3)()
+        if not kernel32.GetProcessTimes(
+            handle, ctypes.byref(created), ctypes.byref(rest[0]),
+            ctypes.byref(rest[1]), ctypes.byref(rest[2]),
+        ):
+            return None
+        return (created.dwHighDateTime << 32) | created.dwLowDateTime
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _alive(pid: int) -> bool:
+    if WINDOWS:
+        return _windows_start_time(pid) is not None
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Running, but not ours to signal — which is answer enough.
+        return True
+
+
+def is_ours(pid: int, marker: str = "rumble_rank", born: int | None = None) -> bool:
     """Is this pid actually us, rather than whatever inherited the number?
 
     Without this check a pid file left by a crash a reboot ago names some
     innocent process, and stop kills it.
+
+    `born` is the start time recorded alongside the pid, and is the strong
+    answer: a pid that has been reused since has a different one. It is also
+    the only answer available on Windows, which has no /proc to read a command
+    line out of — and being forced to write it made the check better than the
+    string match it replaces.
     """
     if pid <= 0:
         return False
+    if born is not None:
+        # Necessary, not sufficient: this rules out a recycled pid, which is
+        # what a stale file gives you.
+        current = start_time(pid)
+        if current is None or current != born:
+            return False
+    if WINDOWS:
+        # No command line to read on Windows, so identity comes from something
+        # only an instance has: the named stop event it armed for itself. An
+        # unrelated process that happens to hold this pid has no such object.
+        return born is not None and _has_stop_event(pid)
     line = _cmdline(pid)
     if not line:
-        # No /proc on this platform is not proof of anything, so fall back to
-        # asking whether the pid exists at all and accept the weaker answer.
         if Path("/proc").is_dir():
             return False
-        try:
-            os.kill(pid, 0)
-            return True
-        except OSError:
-            return False
+        return _alive(pid)
+    # Both, so a pid file naming some innocent long-lived process is still
+    # refused even if its start time were somehow made to match.
     return marker in line
+
+
+def _has_stop_event(pid: int) -> bool:
+    """Windows: can we open the stop event this pid would have armed?"""
+    import ctypes
+
+    EVENT_MODIFY_STATE = 0x0002
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenEventW(EVENT_MODIFY_STATE, False, stop_event_name(pid))
+    if not handle:
+        return False
+    kernel32.CloseHandle(handle)
+    return True
 
 
 def read_pid(path: Path | None = None) -> int | None:
     """The pid of a running instance, or None — including for a stale file."""
     path = path or pid_file()
     try:
-        pid = int(path.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
+        lines = path.read_text(encoding="utf-8").split()
+        pid = int(lines[0])
+    except (OSError, ValueError, IndexError):
         return None
-    return pid if is_ours(pid) else None
+    # Line two, when present, is the start time this pid had when it was
+    # written. Older pid files have only the number and fall back to the
+    # weaker check rather than being treated as stale.
+    born = None
+    if len(lines) > 1:
+        try:
+            born = int(lines[1])
+        except ValueError:
+            born = None
+    return pid if is_ours(pid, born=born) else None
 
 
 def write_pid(path: Path | None = None, pid: int | None = None) -> None:
+    """Record who is running, and enough to tell it apart from its successor."""
     path = path or pid_file()
+    pid = pid or os.getpid()
     path.parent.mkdir(parents=True, exist_ok=True)
+    born = start_time(pid)
     tmp = path.with_suffix(".pid.tmp")
-    tmp.write_text(f"{pid or os.getpid()}\n", encoding="utf-8")
+    tmp.write_text(f"{pid}\n{born}\n" if born is not None else f"{pid}\n",
+                   encoding="utf-8")
     tmp.replace(path)
 
 
@@ -144,6 +271,118 @@ def daemonise(log: Path | None = None) -> None:
             pass
 
 
+#: Windows has no signals worth the name, so a stop is a named event the
+#: running instance waits on. Per pid, so two instances never hear each other.
+def stop_event_name(pid: int) -> str:
+    return f"Local\\RumbleRank-stop-{pid}"
+
+
+def _ask_to_stop(pid: int) -> bool:
+    """Ask politely. True if the request was delivered."""
+    if not WINDOWS:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            return True
+        except OSError:
+            return False
+    import ctypes
+
+    EVENT_MODIFY_STATE = 0x0002
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenEventW(EVENT_MODIFY_STATE, False, stop_event_name(pid))
+    if not handle:
+        # Nothing listening — an older build, or a process that never got as
+        # far as arming it. The caller falls through to insisting.
+        return True
+    try:
+        return bool(kernel32.SetEvent(handle))
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _force_stop(pid: int) -> None:
+    """Insist. Nothing is lost: the store appends as it records."""
+    if not WINDOWS:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        return
+    import ctypes
+
+    PROCESS_TERMINATE = 0x0001
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+    if not handle:
+        return
+    try:
+        kernel32.TerminateProcess(handle, 1)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def listen_for_stop(on_stop) -> object | None:
+    """Arm the stop event, and call `on_stop` when someone sets it.
+
+    Windows only; on POSIX the signal handler already does this job. Returns
+    the thread so a caller can hold it, or None when there is nothing to arm.
+    """
+    if not WINDOWS:
+        return None
+    import ctypes
+    import threading
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.CreateEventW(None, True, False, stop_event_name(os.getpid()))
+    if not handle:
+        return None
+
+    def wait() -> None:
+        INFINITE = 0xFFFFFFFF
+        kernel32.WaitForSingleObject(handle, INFINITE)
+        on_stop()
+
+    thread = threading.Thread(target=wait, name="stop-event", daemon=True)
+    thread.start()
+    return thread
+
+
+def spawn_detached(argv: list[str], log: Path | None = None) -> int:
+    """Start a detached copy of ourselves. Windows' answer to the double fork.
+
+    There is no fork here, so the process re-runs itself with the same
+    arguments and a flag saying it is the child. DETACHED_PROCESS gives it no
+    console to be killed with, and CREATE_NEW_PROCESS_GROUP keeps a Ctrl+C in
+    the launching terminal from reaching it.
+    """
+    log = log or log_file()
+    log.parent.mkdir(parents=True, exist_ok=True)
+    DETACHED_PROCESS = 0x00000008
+    CREATE_NEW_PROCESS_GROUP = 0x00000200
+    CREATE_NO_WINDOW = 0x08000000
+    handle = open(log, "ab", buffering=0)
+    try:
+        child = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL, stdout=handle, stderr=handle,
+            creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+            close_fds=True,
+            cwd=str(Path.home()),
+        )
+    finally:
+        handle.close()
+    return child.pid
+
+
+def windowless_python() -> str:
+    """pythonw.exe when there is one: python.exe flashes a console window even
+    detached, and a background service should not blink at you on login."""
+    if not WINDOWS:
+        return sys.executable
+    candidate = Path(sys.executable).with_name("pythonw.exe")
+    return str(candidate) if candidate.exists() else sys.executable
+
+
 def stop(path: Path | None = None, *, grace: float = STOP_GRACE) -> tuple[bool, str]:
     """Ask a running instance to stop, and wait for it to actually go."""
     path = path or pid_file()
@@ -151,24 +390,20 @@ def stop(path: Path | None = None, *, grace: float = STOP_GRACE) -> tuple[bool, 
     if pid is None:
         clear_pid(path)
         return False, "not running"
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except OSError as failure:
-        return False, f"could not signal {pid}: {failure}"
+    born = start_time(pid)
+    if not _ask_to_stop(pid):
+        return False, f"could not signal {pid}"
 
     deadline = time.monotonic() + grace
     while time.monotonic() < deadline:
-        if not is_ours(pid):
+        if not is_ours(pid, born=born):
             clear_pid(path)
             return True, f"stopped {pid}"
         time.sleep(0.1)
 
     # It had its chance. A recording in progress is already on disk — the
     # store appends as it goes — so nothing is lost by insisting.
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
+    _force_stop(pid)
     time.sleep(0.2)
     clear_pid(path)
     return True, f"killed {pid} after {grace:.0f}s"
@@ -195,16 +430,41 @@ X-GNOME-Autostart-enabled=true
 
 
 def autostart_command(port: int, *, python: str | None = None) -> str:
-    """The command a desktop session should run at login.
+    r"""The command a desktop session should run at login.
 
     The interpreter is spelt out rather than relying on a `rumble-rank` on
     PATH, because a login session's PATH is not the shell's and a venv is not
-    on it at all.
+    on it at all. On Windows it is quoted, because the usual place for a Python
+    is under "Program Files" and an unquoted space there runs "C:\Program".
     """
-    return f"{python or sys.executable} -m rumble_rank --daemon --no-browser --port {port}"
+    interpreter = python or (windowless_python() if WINDOWS else sys.executable)
+    tail = f"-m rumble_rank --daemon --no-browser --port {port}"
+    if WINDOWS:
+        return f'"{interpreter}" {tail}'
+    return f"{interpreter} {tail}"
+
+
+def _run_key():
+    """The per-user Run key, created if this profile has never had one.
+
+    A fresh Windows account does not necessarily have it: nothing has ever
+    asked to start at login, so the key was never made. OpenKey raises there,
+    which turned "enable autostart" into a crash on exactly the machines most
+    likely to be a clean install.
+    """
+    import winreg
+
+    return winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                              winreg.KEY_READ | winreg.KEY_WRITE)
 
 
 def autostart_on(port: int, path: Path | None = None) -> Path:
+    if WINDOWS:
+        import winreg
+
+        with _run_key() as key:
+            winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, autostart_command(port))
+        return autostart_file()
     path = path or autostart_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(DESKTOP_ENTRY.format(command=autostart_command(port)), encoding="utf-8")
@@ -212,6 +472,15 @@ def autostart_on(port: int, path: Path | None = None) -> Path:
 
 
 def autostart_off(path: Path | None = None) -> bool:
+    if WINDOWS:
+        import winreg
+
+        try:
+            with _run_key() as key:
+                winreg.DeleteValue(key, RUN_VALUE)
+            return True
+        except OSError:
+            return False
     path = path or autostart_file()
     try:
         path.unlink()
@@ -221,4 +490,16 @@ def autostart_off(path: Path | None = None) -> bool:
 
 
 def autostart_is_on(path: Path | None = None) -> bool:
+    if WINDOWS:
+        import winreg
+
+        try:
+            # Read-only, and OpenKey rather than CreateKeyEx: merely asking
+            # whether we start at login should not make the key that says so.
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                                winreg.KEY_READ) as key:
+                winreg.QueryValueEx(key, RUN_VALUE)
+            return True
+        except OSError:
+            return False
     return (path or autostart_file()).exists()

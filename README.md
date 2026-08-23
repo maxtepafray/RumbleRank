@@ -513,9 +513,22 @@ rumble-rank stop            # ask it to stop, and wait until it has
 rumble-rank autostart       # start at login (--off to undo)
 ```
 
-`--daemon` double-forks, so the server outlives the terminal that started it
-and can never pick up a controlling terminal again. It leaves a pid file in
-`$XDG_RUNTIME_DIR` and logs to `~/.local/state/rumble-rank/rumble-rank.log`.
+The same four commands work on Linux and Windows; almost nothing behind them is
+shared, because Windows has no `fork`, no `/proc`, and no `SIGTERM`.
+
+| | Linux | Windows |
+| --- | --- | --- |
+| Detach | double fork, `setsid` | re-run detached, `DETACHED_PROCESS` |
+| State | `$XDG_RUNTIME_DIR`, `~/.local/state` | `%LOCALAPPDATA%\RumbleRank` |
+| Stop | `SIGTERM` | a named event the instance waits on |
+| Login entry | XDG `.desktop` file | `HKCU\…\Run` registry value |
+| Tray | D-Bus StatusNotifierItem | `Shell_NotifyIcon` on a hidden window |
+
+`--daemon` double-forks on Linux, so the server outlives the terminal that
+started it and can never pick up a controlling terminal again. Windows cannot
+fork, so it re-runs itself detached instead and the copy writes its own pid
+file — only that copy knows its own start time, which is what makes the file
+readable later rather than merely present.
 
 Two details worth knowing, because both were bugs first:
 
@@ -524,9 +537,13 @@ Two details worth knowing, because both were bugs first:
   recorder had started would leave a background server with no recorder in it —
   running, serving, silently recording nothing.
 - `stop` never signals a pid it cannot prove is ours. A pid file outlives the
-  process that wrote it, and that number is eventually reused; every pid is
-  checked against what the kernel says it is running before anything is sent to
-  it. A pid file naming `init` stops nothing.
+  process that wrote it, and that number is eventually reused, so the file
+  records the process's *start time* beside its pid: a recycled pid has a
+  different one. On Linux that is checked alongside the command line, so a pid
+  file naming `init` stops nothing even if the times somehow agreed. Windows
+  has no command line to read, so the proof there is the named stop event —
+  only a real instance has one, and an unrelated process holding that pid does
+  not.
 
 Nothing is installed at login unless you ask: `autostart` writes an XDG desktop
 entry naming the interpreter by full path, because a login session's `PATH` is
@@ -563,9 +580,15 @@ is recording. The panel is never asked to poll: when the recording state
 changes the item emits `NewToolTip` and `NewIcon`, the menu emits
 `LayoutUpdated`, and the panel comes back for the new values.
 
+On Windows the same icon goes up through `Shell_NotifyIcon`, which needs a real
+window: the shell delivers clicks to a window procedure, so a program with no
+windows cannot have a tray icon at all. `rumble_rank/wintray.py` makes one that
+is never shown and pumps its messages on a dedicated thread. The icon is the
+same drawing, with its bytes swapped to the order a Windows bitmap wants.
+
 A desktop with no tray on it is a fact, not a failure. If there is no session
-bus, or nothing owning `org.kde.StatusNotifierWatcher`, the server says so once
-and carries on serving with no icon.
+bus, nothing owning `org.kde.StatusNotifierWatcher`, or no shell to accept the
+icon, the server says so once and carries on serving without one.
 
 ---
 
@@ -679,6 +702,7 @@ rumble_rank/
   daemon.py         detaching, pid files, the login entry
   dbus.py           the D-Bus wire protocol, by hand
   tray.py           the tray icon and its menu, on top of dbus.py
+  wintray.py        the same icon on Windows, through Shell_NotifyIcon
   web/              UI + extension — one copy of every asset
     index.html  app.js  app.css
     manifest.json  background.js     load this folder as the extension

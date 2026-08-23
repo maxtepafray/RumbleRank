@@ -10,6 +10,7 @@ import socket
 import signal
 import sys
 import threading
+import time
 import webbrowser
 
 from rumble_rank import APP_NAME, __version__, daemon
@@ -131,6 +132,13 @@ def _parser() -> argparse.ArgumentParser:
         help="with autostart: remove the login entry instead of writing it",
     )
     p.add_argument(
+        # Windows cannot fork, so --daemon re-runs this program detached and
+        # the copy that is already detached is told so with this.
+        "--detached-child",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    p.add_argument(
         "--version",
         action="version",
         version=f"{APP_NAME} {__version__}",
@@ -158,6 +166,42 @@ def _open_browser(url: str) -> None:
             pass
 
     threading.Timer(0.4, go).start()
+
+
+#: Options that carry a value, for rebuilding the command line for the child.
+_VALUE_FLAGS = (
+    "--host", "--port", "--history-dir", "--rank-every", "--climate-every",
+    "--channel-every", "--record",
+)
+
+
+def _child_argv(args) -> list[str]:
+    """This same command, aimed at the detached copy.
+
+    Rebuilt from the parsed arguments rather than copied from sys.argv, so that
+    a value given as --port=8765 and one given as --port 8765 produce the same
+    child, and nothing arrives twice.
+    """
+    argv = [daemon.windowless_python(), "-m", "rumble_rank", "--detached-child",
+            "--no-browser", "--host", args.host, "--port", str(args.port),
+            "--rank-every", str(args.rank_every),
+            "--climate-every", str(args.climate_every),
+            "--channel-every", str(args.channel_every)]
+    if args.history_dir:
+        argv += ["--history-dir", str(args.history_dir)]
+    if not args.history:
+        argv.append("--no-history")
+    if not args.headless:
+        argv.append("--no-headless")
+    if not args.tray:
+        argv.append("--no-tray")
+    if args.quiet:
+        argv.append("--quiet")
+    if args.record:
+        argv += ["--record", args.record]
+    for channel in args.watch or []:
+        argv += ["--watch", channel]
+    return argv
 
 
 def _port_in_use(host: str, port: int) -> str | None:
@@ -193,11 +237,19 @@ def _control(args) -> int | None:
               f" ({daemon.autostart_file()})")
         return 0 if state["running"] else 1
     if command == "autostart":
-        if args.off:
-            removed = daemon.autostart_off()
-            print("Removed from login." if removed else "Was not set to start at login.")
-            return 0
-        written = daemon.autostart_on(args.port)
+        # Writing the entry can be refused — a locked-down profile, a policy, a
+        # registry hive that is not loaded — and that is worth saying rather
+        # than raising through as a traceback.
+        try:
+            if args.off:
+                removed = daemon.autostart_off()
+                print("Removed from login." if removed else "Was not set to start at login.")
+                return 0
+            written = daemon.autostart_on(args.port)
+        except OSError as refused:
+            print(f"Could not change the login entry: {refused}", file=sys.stderr)
+            print(f"  wanted: {daemon.autostart_file()}", file=sys.stderr)
+            return 1
         print(f"Will start at login: {written}")
         print(f"  {daemon.autostart_command(args.port)}")
         return 0
@@ -218,7 +270,18 @@ def main(argv: list[str] | None = None) -> int:
     if handled is not None:
         return handled
 
-    if args.daemon:
+    if args.detached_child:
+        # Already detached by the parent; stdout is the log file it opened.
+        daemon.write_pid()
+        atexit.register(daemon.clear_pid)
+        try:
+            sys.stdout.reconfigure(line_buffering=True)
+            sys.stderr.reconfigure(line_buffering=True)
+        except (AttributeError, ValueError):
+            pass
+        args.daemon = True
+
+    if args.daemon and not args.detached_child:
         running = daemon.read_pid()
         if running:
             print(f"{APP_NAME} is already running — pid {running}", file=sys.stderr)
@@ -236,6 +299,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  app  http://{shown}:{args.port}/")
         print(f"  log  {daemon.log_file()}")
         print("  stop  rumble-rank stop")
+        if daemon.WINDOWS:
+            # No fork: run ourselves again, detached, and let that copy be the
+            # server. The child writes its own pid file, because only it knows
+            # its own start time — and that is what makes the pid file readable
+            # later rather than merely present.
+            child = daemon.spawn_detached(_child_argv(args))
+            for _ in range(60):
+                if daemon.read_pid():
+                    break
+                time.sleep(0.25)
+            running = daemon.read_pid()
+            if not running:
+                print(f"  the background copy (pid {child}) did not come up — "
+                      f"see {daemon.log_file()}", file=sys.stderr)
+                return 1
+            return 0
         daemon.daemonise()
         daemon.write_pid()
         atexit.register(daemon.clear_pid)
@@ -301,8 +380,12 @@ def main(argv: list[str] | None = None) -> int:
 
     icon = None
     if args.tray and not _headless():
-        from rumble_rank.tray import Tray
         from rumble_rank.server import tray_status
+
+        if daemon.WINDOWS:
+            from rumble_rank.wintray import WinTray as Tray
+        else:
+            from rumble_rank.tray import Tray
 
         icon = Tray(url, status=tray_status, on_quit=shutdown)
         if icon.start():
@@ -318,6 +401,10 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(sig, shutdown)
         except (ValueError, OSError):  # not on the main thread, or unsupported
             pass
+    # On Windows SIGTERM does not arrive from another process at all, so a
+    # stop is a named event this instance waits on. Armed after the signal
+    # handlers so both routes lead to the same shutdown.
+    daemon.listen_for_stop(shutdown)
 
     try:
         httpd.serve_forever()

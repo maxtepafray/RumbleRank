@@ -82,6 +82,22 @@ def draw_icon(size: int, recording: bool) -> bytes:
     return bytes(pixels)
 
 
+def argb_to_bgra(pixels: bytes) -> bytes:
+    """The same icon, in the byte order a Windows bitmap wants.
+
+    draw_icon produces ARGB in network order because that is what the tray
+    protocol asks for on Linux. A Windows DIB is a little-endian 0xAARRGGBB
+    DWORD, which laid out in bytes is B, G, R, A. Getting this backwards does
+    not fail — it draws the icon in the wrong colours, which is why it lives
+    here, where it can be tested without a Windows machine to test it on.
+    """
+    out = bytearray(len(pixels))
+    for i in range(0, len(pixels), 4):
+        a, r, g, b = pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]
+        out[i], out[i + 1], out[i + 2], out[i + 3] = b, g, r, a
+    return bytes(out)
+
+
 def icon_pixmaps(recording: bool, sizes=(22, 44)) -> list:
     """The icon at a few sizes, for the panel to choose between."""
     return [(size, size, list(draw_icon(size, recording))) for size in sizes]

@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from rumble_rank import dbus as D  # noqa: E402
 from rumble_rank import tray as T  # noqa: E402
 
+WIN = os.name == "nt"
 FAILURES = 0
 
 
@@ -171,13 +172,24 @@ except D.DBusError:
 
 # --- the address -----------------------------------------------------------------
 
+if WIN:
+    # No session bus exists here, and asking must answer rather than raise:
+    # tray.py is imported on Windows too, by wintray.py, for the icon it draws.
+    ok("there is no session bus on Windows", D.session_address() is None)
+    os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/run/user/1000/bus"
+    ok("...even when something sets the variable", D.session_address() is None)
+    os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+
 was = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
 os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/run/user/1000/bus"
-ok("a plain unix path is found", D.session_address() == "/run/user/1000/bus")
+if not WIN:
+    ok("a plain unix path is found", D.session_address() == "/run/user/1000/bus")
 os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/tmp/bus,guid=abc"
-ok("...ignoring what follows it", D.session_address() == "/tmp/bus")
+if not WIN:
+    ok("...ignoring what follows it", D.session_address() == "/tmp/bus")
 os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:abstract=/tmp/dbus-x,guid=abc"
-ok("an abstract socket keeps its leading NUL", D.session_address() == "\0/tmp/dbus-x")
+if not WIN:
+    ok("an abstract socket keeps its leading NUL", D.session_address() == "\0/tmp/dbus-x")
 os.environ["DBUS_SESSION_BUS_ADDRESS"] = "tcp:host=localhost,port=1"
 ok("a bus we cannot speak to is no address", D.session_address() is None)
 if was is None:
@@ -202,6 +214,21 @@ lit = T.draw_icon(22, recording=True)
 ok("recording changes the icon", lit != pixels)
 ok("...to something with red in it",
    any(lit[i + 1] > 200 and lit[i + 2] < 120 for i in range(0, len(lit), 4)))
+# The Windows tray wants the same picture with its bytes the other way round.
+# This cannot be tested on Windows from here, so it is tested here instead.
+one = bytes([0xFF, 0x11, 0x22, 0x33])
+ok("argb becomes bgra", T.argb_to_bgra(one) == bytes([0x33, 0x22, 0x11, 0xFF]),
+   T.argb_to_bgra(one))
+ok("...and back again", T.argb_to_bgra(T.argb_to_bgra(one)) == one)
+ok("...over a whole icon", len(T.argb_to_bgra(T.draw_icon(16, False))) == 16 * 16 * 4)
+ok("transparent stays transparent", T.argb_to_bgra(b"\0\0\0\0") == b"\0\0\0\0")
+# The accent green must still be green after the swap, not blue: R and B
+# crossing over silently is the whole failure mode.
+green = T.argb_to_bgra(bytes([0xFF, *T.ACCENT]))
+ok("the accent survives as itself",
+   (green[2], green[1], green[0]) == T.ACCENT, list(green))
+ok("...with alpha last", green[3] == 0xFF)
+
 sizes = {(w, h) for w, h, _ in T.icon_pixmaps(False)}
 ok("the icon is offered at more than one size", len(sizes) > 1, sizes)
 ok("...and each is the length its dimensions claim",
@@ -347,8 +374,10 @@ ok("...and it says why", "no system tray" in (nowhere.failed or ""), nowhere.fai
 
 # --- against the real bus, when there is one ---------------------------------------
 
-if not D.session_address():
-    print("\n(no session bus — skipping the live tests)")
+if WIN:
+    print("\n(Windows: no session bus, and no tray here — see wintray.py)")
+elif not D.session_address():
+    print("\n(no session bus - skipping the live tests)")
 else:
     try:
         live = D.Connection().connect()
