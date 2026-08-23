@@ -320,6 +320,12 @@ tense: `3.3 h of a 6h 49m run · 06:21 PM → 08:58 PM`. That first figure is wh
 was recorded; the second is how long the stream had been going, since recording
 usually starts well after the stream did.
 
+**A recording of a stream that is still going is not history.** Recordings sampled
+in the last hour are checked against Rumble and marked `live` with their current
+viewer count; clicking one ranks it and picks tracking back up, so the chat
+watcher and the sampler point at it again and the timeline carries on from what
+is already stored — rather than opening it read-only as though it had finished.
+
 `?history=<video_id>` opens a recording directly, and selecting one puts it in the
 address bar, so a refresh keeps you where you were.
 

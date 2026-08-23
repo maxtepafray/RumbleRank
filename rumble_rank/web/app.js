@@ -1768,6 +1768,22 @@
     return null;
   }
 
+  /* Probing costs a request per stream, so only ask about the ones that could
+   * plausibly still be running: sampling stopped recently, and there is a link
+   * to rank. A stream recorded days ago is not coming back. */
+  function maybeStillLive(entry, now) {
+    if (!entry || entry.tracked) return false;
+    if (!entry.url && !entry.slug) return false;
+    if (!entry.last_at) return false;
+    return (now || Date.now() / 1000) - entry.last_at < 3600;
+  }
+
+  function recordingUrl(entry) {
+    if (!entry) return null;
+    if (entry.url) return entry.url;
+    return entry.slug ? `${BASE}/${entry.slug}.html` : null;
+  }
+
   /** A recording's name for a list row: what it was called, else its id. */
   function recordingLabel(entry) {
     if (!entry) return "";
@@ -2970,6 +2986,33 @@
       list.querySelectorAll("[data-recording]").forEach((row) => {
         row.addEventListener("click", () => openRecording(row.getAttribute("data-recording")));
       });
+      markLiveRecordings(streams, list);
+    }
+
+    /* Say which of these are still going, without asking Rumble about every
+     * recording it has ever kept: only the ones sampled recently, newest few
+     * first. */
+    async function markLiveRecordings(streams, list) {
+      const candidates = streams.filter((entry) => maybeStillLive(entry)).slice(0, 8);
+      for (const entry of candidates) {
+        let live = null;
+        try {
+          live = await watchingNow(entry.video_id);
+        } catch {
+          live = null;
+        }
+        if (!live || !live.is_live) continue;
+        entry.live_now = live.num_watching_now;
+        const row = list.querySelector(`[data-recording="${entry.video_id}"]`);
+        if (!row) continue;
+        const badge = row.querySelector(".edition");
+        if (badge) badge.textContent = "live";
+        else row.querySelector("strong").insertAdjacentHTML("beforeend", ' <span class="edition">live</span>');
+        const facts = row.querySelector(".recording-facts");
+        if (facts) {
+          facts.textContent = `${fmt(live.num_watching_now)} watching now · ${facts.textContent}`;
+        }
+      }
     }
 
     function recordingRow(entry) {
@@ -2989,7 +3032,7 @@
           <strong>${escapeHtml(recordingLabel(entry))}${
             entry.tracked ? ' <span class="edition">live</span>' : ""
           }</strong>
-          <span>${escapeHtml(facts.join(" · "))}</span>
+          <span class="recording-facts">${escapeHtml(facts.join(" · "))}</span>
         </button>
         ${
           entry.url
@@ -2999,11 +3042,43 @@
       </li>`;
     }
 
-    function openRecording(videoId) {
+    async function openRecording(videoId) {
       const entry = ((recordings && recordings.streams) || []).find(
         (row) => String(row.video_id) === String(videoId)
       );
       if (!entry) return;
+
+      /* A recording of a stream that is still going is not a past recording —
+       * it is the stream you want to be tracking. Ranking it re-points the
+       * chat watcher and the sampler at it, and the timeline carries straight
+       * on from what is already stored. */
+      if (!entry.tracked && maybeStillLive(entry)) {
+        const url = recordingUrl(entry);
+        let live = null;
+        try {
+          live = await watchingNow(entry.video_id);
+        } catch {
+          live = null;
+        }
+        if (live && live.is_live && url) {
+          historyView = null;
+          rememberHistoryLink(null);
+          setMode("rank");
+          if (urlInput) urlInput.value = url;
+          /* runRank clears the status line as it starts, so say why we are
+           * ranking only once it has — and let the result speak for itself
+           * when it lands. */
+          const pending = runRank(url, "full");
+          showStatus(
+            `${recordingLabel(entry)} is still live — ranking it to pick tracking back up.`,
+            "note"
+          );
+          await pending;
+          if (lastPayload) showStatus("");
+          return null;
+        }
+      }
+
       /* The stream being tracked is not a past recording — reading it is just
        * the normal live view. */
       historyView = entry.tracked ? null : entry;
@@ -3627,6 +3702,8 @@
     historyModel,
     availableMetrics,
     categoryContext,
+    maybeStillLive,
+    recordingUrl,
     historyCaption,
     historyExportUrl,
     primarySlugFromPoints,

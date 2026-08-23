@@ -976,14 +976,14 @@ footer code { color: var(--ink); }
 .recording-list .recording:hover { background: rgba(255, 255, 255, 0.04); }
 
 .recording-list .recording strong,
-.recording-list .recording span {
+.recording-list .recording .recording-facts {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.recording-list .recording span {
+.recording-list .recording .recording-facts {
   margin-top: 2px;
   color: var(--muted);
   font-size: 13px;

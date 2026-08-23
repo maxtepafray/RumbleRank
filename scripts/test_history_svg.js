@@ -15,7 +15,7 @@ new Function("window", "location", src)(g, loc);
 const {
   historySvg, historyModel, nearestIndex, axisTicks, elapsedLabel, availableMetrics,
   logTicks, logBound, categorySwitches, historyCaption, historyExportUrl,
-  primarySlugFromPoints, recordingLabel, seriesIsLive,
+  primarySlugFromPoints, recordingLabel, seriesIsLive, maybeStillLive, recordingUrl,
 } = g.RumbleRank;
 
 let fails = 0;
@@ -480,6 +480,21 @@ ok("...and is null when never recorded", primarySlugFromPoints([{ t: T, v: 1 }])
 
 ok("a recording is named", recordingLabel({ video_id: "1", title: "A stream" }) === "A stream");
 ok("...or identified", recordingLabel({ video_id: "443991722" }) === "Video 443991722");
+
+// A recording of a stream that is still running should be picked back up, not
+// read as history — but asking Rumble about every recording it has ever kept
+// is not worth it, so only the plausible ones are probed.
+const RECENT = { video_id: "1", url: "https://rumble.com/v1.html", last_at: T };
+ok("a recording sampled just now might still be live", maybeStillLive(RECENT, T + 60));
+ok("...one from yesterday is not", maybeStillLive(RECENT, T + 90000) === false);
+ok("...the tracked stream is not a candidate", maybeStillLive({ ...RECENT, tracked: true }, T + 60) === false);
+ok("...nor one with no link to rank", maybeStillLive({ video_id: "1", last_at: T }, T + 60) === false);
+ok("...nor one that recorded nothing", maybeStillLive({ video_id: "1", url: "x" }, T + 60) === false);
+ok("a slug is link enough", maybeStillLive({ video_id: "1", slug: "v7ein4w", last_at: T }, T + 60));
+
+ok("a url is used as given", recordingUrl(RECENT) === "https://rumble.com/v1.html");
+ok("...or built from the slug", recordingUrl({ slug: "v7ein4w" }) === "https://rumble.com/v7ein4w.html");
+ok("...and is null when there is neither", recordingUrl({ video_id: "1" }) === null);
 
 ok("export urls carry the stream", historyExportUrl("", "443991722", "csv").includes("video_id=443991722"));
 ok("...and the format", historyExportUrl("", "1", "json").includes("format=json"));
