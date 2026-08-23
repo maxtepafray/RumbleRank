@@ -233,6 +233,38 @@ ok("the swap is marked on the chart", swapSvg.includes("hswitch"));
 ok("...and labelled with the new game", swapSvg.includes("→ Atelier Ryza"));
 ok("a chart with no swaps has no markers", !historySvg(real, null, ["v", "r"]).includes("hswitch"));
 
+// Events sit on a rail above the plot, not among the lines.
+const railed = historyModel(swapped, ["cr:gaming"], NAMES);
+ok("a rail is reserved above the plot", railed.headH > 0 && railed.pad.t > 14, [railed.headH, railed.pad.t]);
+ok("no events means no wasted rail", historyModel(real, ["v"]).headH === 0);
+ok("the label sits above the plot", (() => {
+  const y = Number(swapSvg.match(/hswitch-label" x="[\d.]+" y="([\d.]+)"/)[1]);
+  return y < railed.pad.t;
+})());
+ok("the marker still spans the plot", (() => {
+  const line = swapSvg.match(/class="hswitch" x1="[\d.]+" y1="([\d.]+)" x2="[\d.]+" y2="([\d.]+)"/);
+  return Number(line[1]) === railed.pad.t && Number(line[2]) === railed.pad.t + railed.plotH;
+})());
+
+const crowdedEvents = historyModel([
+  { t: T, cr: { gaming: 4, "sea-of-stars": 1 } },
+  { t: T + 60, cr: { gaming: 4, "atelier-ryza": 1 } },
+  { t: T + 120, cr: { gaming: 4, "chrono-trigger": 1 } },
+  { t: T + 1200, v: 10 },
+], ["cr:gaming"]);
+ok("switches landing together are nudged apart",
+   crowdedEvents.events.some((e) => e.moved), crowdedEvents.events.map((e) => [e.at, e.x]));
+ok("...and tethered back to when they happened",
+   (historySvg([
+     { t: T, cr: { gaming: 4, "sea-of-stars": 1 } },
+     { t: T + 60, cr: { gaming: 4, "atelier-ryza": 1 } },
+     { t: T + 120, cr: { gaming: 4, "chrono-trigger": 1 } },
+     { t: T + 1200, v: 10 },
+   ], null, ["cr:gaming"]).match(/hswitch-leader/g) || []).length >= 1);
+ok("...without running off the right edge",
+   crowdedEvents.events.every((e) => e.x < crowdedEvents.W - crowdedEvents.pad.r),
+   crowdedEvents.events.map((e) => e.x));
+
 // --- crowded numbers get pushed apart and tethered ---------------------------
 
 const crowded = historyModel([{ t: T, v: 1800, c: 30 }, { t: T + 30, v: 1400, c: 12 }], ["v", "c"]);

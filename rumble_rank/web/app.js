@@ -1256,6 +1256,8 @@
   const HISTORY_SCALE_DEFAULT = { logRank: true, anchorTop: true, zeroBase: true };
   // Closest two axis numbers may sit before one gets moved and tethered.
   const LABEL_MIN_GAP = 12;
+  // Room above the plot for the event rail, when there is anything to put in it.
+  const EVENT_RAIL_HEIGHT = 18;
   const HISTORY_SCALE_TOGGLES = [
     { key: "logRank", label: "Log rank scale" },
     { key: "anchorTop", label: "Anchor #1 at top" },
@@ -1274,7 +1276,11 @@
     const scale = Object.assign({}, HISTORY_SCALE_DEFAULT, scales || {});
     const W = 720;
     const H = 240;
-    const pad = { t: 14, r: 62, b: 42, l: 62 };
+    /* Events get a rail of their own above the plot. Inside it, their labels
+     * competed with the lines for the same pixels. */
+    const events = categorySwitches(points, categoryLabels);
+    const headH = events.length ? EVENT_RAIL_HEIGHT : 0;
+    const pad = { t: 14 + headH, r: 62, b: 42, l: 62 };
     const plotW = W - pad.l - pad.r;
     const plotH = H - pad.t - pad.b;
     const t0 = points.length ? points[0].t : 0;
@@ -1422,6 +1428,38 @@
       }
     }
 
+    /* Along the rail, left to right, nudged apart when two switches land close
+     * together and tethered back to the moment they happened. */
+    const railEvents = [];
+    for (const event of events) {
+      if (event.t < t0 || event.t > t1) continue;
+      const text = event.added.length
+        ? `→ ${event.added.join(", ")}`
+        : `left ${event.removed.join(", ")}`;
+      railEvents.push({
+        t: event.t,
+        text,
+        at: pad.l + ((event.t - t0) / Math.max(1, t1 - t0)) * plotW,
+      });
+    }
+    railEvents.sort((a, b) => a.at - b.at);
+    let cursor = -Infinity;
+    for (const event of railEvents) {
+      /* No text metrics in here, so estimate: the rail font is 10px. */
+      const width = event.text.length * 5.1 + 10;
+      event.x = Math.max(event.at, cursor);
+      cursor = event.x + width;
+    }
+    const overshoot = railEvents.length
+      ? railEvents[railEvents.length - 1].x +
+        railEvents[railEvents.length - 1].text.length * 5.1 -
+        (W - pad.r)
+      : 0;
+    if (overshoot > 0) {
+      for (const event of railEvents) event.x = Math.max(pad.l, event.x - overshoot);
+    }
+    for (const event of railEvents) event.moved = Math.abs(event.x - event.at) > 1.5;
+
     /* Two numbers a few pixels apart are two numbers nobody can read. Push the
      * crowded ones apart and remember where each one belongs, so the renderer
      * can tether it back to its real height with a leader line. */
@@ -1452,7 +1490,9 @@
       t1,
       span,
       lines,
-      switches: categorySwitches(points, categoryLabels),
+      switches: events,
+      events: railEvents,
+      headH,
       axisLabels,
       gridTicks,
       leftMeta: (lines.find((l) => l.side === "left" && l.solo) || {}).meta || null,
@@ -1568,22 +1608,18 @@
       )
       .join("");
 
-    /* A switch is worth seeing even when no rank line is drawn: it explains
-     * why a rank jumped, or why a category line simply stops. */
-    const switches = categorySwitches(points, categoryLabels)
-      .filter((event) => event.t >= m.t0 && event.t <= m.t1)
-      .map((event, i) => {
+    /* Events live on their own rail above the plot: the marker still runs the
+     * full height, so you can see when it happened against every line, but the
+     * words sit where nothing else is drawn. */
+    const switches = m.events
+      .map((event) => {
         const px = m.x(event.t);
-        const label = event.added.length
-          ? `→ ${event.added.join(", ")}`
-          : `left ${event.removed.join(", ")}`;
-        /* Alternate the label height so two switches close together do not
-         * print over each other. */
-        const y = pad.t + 10 + (i % 2) * 12;
-        const anchor = px > W * 0.7 ? "end" : "start";
-        const dx = anchor === "end" ? -4 : 4;
+        const railY = pad.t - 6;
+        const tether = event.moved
+          ? `<polyline class="ha-leader hswitch-leader" points="${event.x.toFixed(1)},${railY + 2} ${event.x.toFixed(1)},${(pad.t - 3).toFixed(1)} ${px.toFixed(1)},${pad.t}"></polyline>`
+          : "";
         return `<line class="hswitch" x1="${px.toFixed(1)}" y1="${pad.t}" x2="${px.toFixed(1)}" y2="${floor}"></line>
-          <text class="ha hswitch-label" style="text-anchor:${anchor}" x="${(px + dx).toFixed(1)}" y="${y}">${escapeHtml(label)}</text>`;
+          ${tether}<text class="ha hswitch-label" x="${event.x.toFixed(1)}" y="${railY}">${escapeHtml(event.text)}</text>`;
       })
       .join("");
 

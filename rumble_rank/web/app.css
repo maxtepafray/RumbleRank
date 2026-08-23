@@ -854,6 +854,7 @@ footer code { color: var(--ink); }
 /* Where the stream changed what it was filed under. */
 .hchart .hswitch { stroke: #eed49f; stroke-width: 1; stroke-dasharray: 2 4; opacity: 0.7; }
 .hchart .hswitch-label { fill: #eed49f; font-size: 10px; }
+.hchart .hswitch-leader { stroke: #eed49f; opacity: 0.6; }
 .hchart .ha-into { fill: var(--muted); font-size: 10px; opacity: 0.85; }
 .hchart .ha-end { text-anchor: end; }
 

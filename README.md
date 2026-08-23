@@ -263,7 +263,9 @@ tooltip, and a sparsely-sampled one says when it was last measured.
 
 **Game and category switches** are caught for free: each ranked point records
 the categories it was ranked in, so a change between two of them is a switch.
-They are marked on the chart, counted in the caption, listed in the tooltip
+They get a rail of their own above the plot — a marker down the chart for the
+moment, the name of the new game up where nothing else is drawn — and are
+counted in the caption, listed in the tooltip
 ("In category: Chrono Trigger, since 07:45 PM"), and served as
 `category_switches` on `/api/history`. Only ranked points carry categories, so a
 switch is dated no more precisely than the ranks either side of it — rank more
