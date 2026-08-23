@@ -1964,6 +1964,73 @@
     return entry.title || `Video ${entry.video_id}`;
   }
 
+  /** Everything about a recording worth matching a typed word against. */
+  function recordingHaystack(entry) {
+    if (!entry) return "";
+    return [
+      entry.title,
+      entry.channel,
+      entry.video_id,
+      entry.slug,
+      ...Object.values(entry.categories || {}),
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+  }
+
+  const RECORDING_FILTERS = [
+    { key: "all", label: "All" },
+    { key: "live", label: "Recording" },
+    { key: "past", label: "Ended" },
+  ];
+
+  /** The rows to show, given what has been typed and which filter is on.
+   *
+   * Every word has to match, not any of them: typing more narrows the list,
+   * which is what a search box is for. Order is left as it came — newest
+   * first, from the store.
+   */
+  function filterRecordings(streams, opts) {
+    const { query = "", filter = "all" } = opts || {};
+    const terms = String(query || "")
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    return (streams || []).filter((entry) => {
+      const live = Boolean(entry.recording || entry.tracked);
+      if (filter === "live" && !live) return false;
+      if (filter === "past" && live) return false;
+      if (!terms.length) return true;
+      const hay = recordingHaystack(entry);
+      return terms.every((term) => hay.includes(term));
+    });
+  }
+
+  const RECORDINGS_PER_PAGE = 12;
+
+  /** One page of a list, and enough about the rest to describe it.
+   *
+   * The page number is clamped rather than trusted: filtering a list while
+   * standing on page four has to land somewhere, and the last page is a better
+   * answer than an empty one.
+   */
+  function pageOf(items, page, perPage) {
+    const all = items || [];
+    const size = Math.max(1, perPage || RECORDINGS_PER_PAGE);
+    const pages = Math.max(1, Math.ceil(all.length / size));
+    const current = Math.min(Math.max(1, Math.floor(page) || 1), pages);
+    const from = (current - 1) * size;
+    return {
+      items: all.slice(from, from + size),
+      page: current,
+      pages,
+      total: all.length,
+      first: all.length ? from + 1 : 0,
+      last: Math.min(all.length, from + size),
+    };
+  }
+
   /* Sampling stopping is all we know; nothing on disk says a stream ended. A
    * series nobody has added to in a few sample intervals is treated as over,
    * which is wrong for a few minutes after a server restart and right for
@@ -2252,7 +2319,30 @@
             <h3>Recordings</h3>
             <p data-rr="recordingsNote"></p>
           </div>
+          <div class="recording-tools" data-rr="recordingTools" hidden>
+            <input
+              type="search"
+              class="recording-search"
+              data-rr="recordingSearch"
+              placeholder="Search title, channel or category"
+              autocomplete="off"
+              spellcheck="false"
+            >
+            <div class="tabs" data-rr="recordingFilters">
+              ${RECORDING_FILTERS.map(
+                (f) =>
+                  `<button type="button" class="tab-btn${
+                    f.key === "all" ? " active" : ""
+                  }" data-filter="${f.key}">${f.label}</button>`
+              ).join("")}
+            </div>
+          </div>
           <ol class="recording-list" data-rr="recordingList"></ol>
+          <div class="recording-pager" data-rr="recordingPager" hidden>
+            <button type="button" class="text-btn" data-page="prev">&larr; Newer</button>
+            <span data-rr="recordingPageLabel"></span>
+            <button type="button" class="text-btn" data-page="next">Older &rarr;</button>
+          </div>
         </section>
         <section class="climate" data-rr="climateWrap" hidden>
           <div class="charts-head">
@@ -2404,6 +2494,9 @@
      * read, which has no rank payload behind it. */
     let historyView = null;
     let recordings = null;
+    let recordingQuery = "";
+    let recordingFilter = "all";
+    let recordingPage = 1;
     let mode = "rank";
     let climateTimer = null;
     let climateMinutes = 360;
@@ -3438,17 +3531,64 @@
           : "Recordings are a Full feature: the local app is what does the recording.";
         return;
       }
+      renderRecordings();
+    }
+
+    /* Filtering and paging happen here, not on the server: retention keeps at
+     * most sixty recordings, so the whole list is already in hand and a
+     * keystroke should not cost a round trip. */
+    function renderRecordings() {
+      if (!recordingsWrap || !recordings) return;
+      const note = $("recordingsNote");
+      const list = $("recordingList");
+      const tools = $("recordingTools");
+      const pager = $("recordingPager");
       const streams = recordings.streams || [];
-      note.textContent = streams.length
-        ? `${fmt(streams.length)} recorded ${streams.length === 1 ? "stream" : "streams"}${
-            recordings.persisted ? "" : " · not being saved to disk"
-          }`
-        : "Nothing recorded yet — rank a stream and its timeline starts here.";
-      list.innerHTML = streams.map(recordingRow).join("");
+      const matched = filterRecordings(streams, {
+        query: recordingQuery,
+        filter: recordingFilter,
+      });
+      const page = pageOf(matched, recordingPage);
+      recordingPage = page.page;
+
+      /* The search box is only in the way when there is nothing to search. */
+      if (tools) tools.hidden = streams.length < 2;
+
+      const saved = recordings.persisted ? "" : " · not being saved to disk";
+      if (!streams.length) {
+        note.textContent = "Nothing recorded yet — rank a stream and its timeline starts here.";
+      } else if (!matched.length) {
+        /* Say which of the two came up empty, so the way out is obvious. */
+        const missing = recordingQuery
+          ? `Nothing matches “${recordingQuery}”`
+          : recordingFilter === "live"
+            ? "Nothing is recording right now"
+            : "Nothing here has finished yet";
+        note.textContent = `${missing} — ${fmt(streams.length)} recorded in all.`;
+      } else if (matched.length < streams.length) {
+        note.textContent = `${fmt(matched.length)} of ${fmt(streams.length)} recordings${saved}`;
+      } else {
+        note.textContent = `${fmt(streams.length)} recorded ${
+          streams.length === 1 ? "stream" : "streams"
+        }${saved}`;
+      }
+
+      list.innerHTML = page.items.map(recordingRow).join("");
       list.querySelectorAll("[data-recording]").forEach((row) => {
         row.addEventListener("click", () => openRecording(row.getAttribute("data-recording")));
       });
-      markLiveRecordings(streams, list);
+      if (pager) {
+        pager.hidden = page.pages < 2;
+        const label = $("recordingPageLabel");
+        if (label) {
+          label.textContent = `${fmt(page.first)}–${fmt(page.last)} of ${fmt(page.total)}`;
+        }
+        pager.querySelector('[data-page="prev"]').disabled = page.page <= 1;
+        pager.querySelector('[data-page="next"]').disabled = page.page >= page.pages;
+      }
+      /* Only what is on screen: asking Rumble about a recording nobody can see
+       * is a request spent on nothing. */
+      markLiveRecordings(page.items, list);
     }
 
     /* Say which of these are still going, without asking Rumble about every
@@ -4063,6 +4203,40 @@
         if (historyView) rankThisStream(historyView);
       });
     }
+    const recordingSearch = $("recordingSearch");
+    if (recordingSearch) {
+      recordingSearch.addEventListener("input", () => {
+        recordingQuery = recordingSearch.value || "";
+        /* A narrowed list has different pages; staying on page three of the
+         * old one would show nothing. */
+        recordingPage = 1;
+        renderRecordings();
+      });
+    }
+    const recordingFilters = $("recordingFilters");
+    if (recordingFilters) {
+      recordingFilters.addEventListener("click", (event) => {
+        const btn = event.target.closest("[data-filter]");
+        if (!btn) return;
+        recordingFilter = btn.getAttribute("data-filter");
+        recordingPage = 1;
+        recordingFilters.querySelectorAll("[data-filter]").forEach((other) => {
+          other.classList.toggle("active", other === btn);
+        });
+        renderRecordings();
+      });
+    }
+    const recordingPager = $("recordingPager");
+    if (recordingPager) {
+      recordingPager.addEventListener("click", (event) => {
+        const btn = event.target.closest("[data-page]");
+        if (!btn) return;
+        recordingPage += btn.getAttribute("data-page") === "next" ? 1 : -1;
+        renderRecordings();
+        /* Page two starts at the top of the list, not wherever page one ended. */
+        recordingsWrap.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      });
+    }
     const channelForm = $("channelForm");
     if (channelForm) {
       channelForm.addEventListener("submit", async (event) => {
@@ -4238,6 +4412,10 @@
     historyExportUrl,
     primarySlugFromPoints,
     recordingLabel,
+    filterRecordings,
+    pageOf,
+    recordingHaystack,
+    RECORDING_FILTERS,
     seriesIsLive,
     seriesIsFresh,
     clockAt,

@@ -17,6 +17,7 @@ const {
   logTicks, logBound, categorySwitches, historyCaption, historyExportUrl,
   primarySlugFromPoints, recordingLabel, seriesIsLive, maybeStillLive, recordingUrl,
   wentLiveAt, climateCaption, climateBarsHtml, CLIMATE_METRICS,
+  filterRecordings, pageOf, recordingHaystack,
 } = g.RumbleRank;
 
 let fails = 0;
@@ -640,5 +641,70 @@ ok("a flat non-zero series is still centred",
 // Chat that starts silent and picks up is a range like any other.
 const woke = historyModel([{ t: T, c: 0 }, { t: T + 30, c: 12 }], ["c"]);
 ok("silence that ends is scaled normally", woke.lines[0].y(0) > woke.lines[0].y(12));
+
+// --- searching and paging the recordings list ---------------------------------
+
+const LIST = [
+  { video_id: "1", title: "Wheel Spin Saturdays", channel: "Cancel This Podcast",
+    slug: "v7ein4w", categories: { gaming: "Gaming", "sea-of-stars": "Sea of Stars" },
+    recording: true },
+  { video_id: "2", title: "Live Q&A - 9PM Eastern", channel: "PhilGodlewski",
+    slug: "v7eic5m", categories: { news: "News" } },
+  { video_id: "3", title: "| Game & Rant Episode 7 |", channel: "GameandRant",
+    slug: "v7eiuc2", categories: { gaming: "Gaming" } },
+  { video_id: "444012276", channel: "JokerEffect", slug: "v7ej2zu", categories: {} },
+];
+const ids = (list) => list.map((e) => e.video_id).join(",");
+
+ok("no query keeps everything", filterRecordings(LIST, {}).length === 4);
+ok("a title word matches", ids(filterRecordings(LIST, { query: "wheel" })) === "1");
+ok("...case does not matter", ids(filterRecordings(LIST, { query: "WHEEL" })) === "1");
+ok("a channel matches", ids(filterRecordings(LIST, { query: "godlewski" })) === "2");
+ok("a category label matches", ids(filterRecordings(LIST, { query: "gaming" })) === "1,3");
+ok("an id matches, which is all an untitled recording has",
+   ids(filterRecordings(LIST, { query: "444012276" })) === "444012276");
+ok("a slug matches", ids(filterRecordings(LIST, { query: "v7eic5m" })) === "2");
+// Every word, not any: typing more has to narrow.
+ok("two words both have to match", ids(filterRecordings(LIST, { query: "gaming stars" })) === "1");
+ok("...across fields", ids(filterRecordings(LIST, { query: "gaming rant" })) === "3");
+ok("a word that matches nothing empties the list",
+   filterRecordings(LIST, { query: "gaming zebra" }).length === 0);
+ok("stray spaces are not a term", filterRecordings(LIST, { query: "  " }).length === 4);
+ok("an entry with no title or categories does not throw",
+   filterRecordings([{ video_id: "9" }], { query: "x" }).length === 0);
+ok("nothing at all is an empty list", filterRecordings(null, { query: "x" }).length === 0);
+
+ok("the live filter keeps what is recording",
+   ids(filterRecordings(LIST, { filter: "live" })) === "1");
+ok("...and tracked counts as live",
+   ids(filterRecordings([{ video_id: "5", tracked: true }], { filter: "live" })) === "5");
+ok("the past filter drops it", ids(filterRecordings(LIST, { filter: "past" })) === "2,3,444012276");
+ok("filter and query narrow together",
+   filterRecordings(LIST, { filter: "past", query: "gaming" }).length === 1);
+
+const pages37 = Array.from({ length: 37 }, (_, i) => ({ video_id: String(i + 1) }));
+const p1 = pageOf(pages37, 1, 12);
+ok("a page is the size asked for", p1.items.length === 12);
+ok("...starting at the start", p1.items[0].video_id === "1");
+ok("...and says where it is", p1.first === 1 && p1.last === 12 && p1.total === 37,
+   [p1.first, p1.last, p1.total]);
+ok("...and how pages37 there are", p1.pages === 4, p1.pages);
+const p4 = pageOf(pages37, 4, 12);
+ok("the last page is the remainder", p4.items.length === 1 && p4.last === 37,
+   [p4.items.length, p4.last]);
+// Filtering while standing on a page that no longer exists has to land
+// somewhere, and the last page beats an empty one.
+ok("a page past the end is clamped", pageOf(pages37, 99, 12).page === 4);
+ok("a page before the start is clamped", pageOf(pages37, -3, 12).page === 1);
+ok("a page that is not a number is the first", pageOf(pages37, undefined, 12).page === 1);
+const none = pageOf([], 1, 12);
+ok("an empty list is one empty page", none.pages === 1 && none.items.length === 0);
+ok("...counted from zero, not one", none.first === 0 && none.last === 0, [none.first, none.last]);
+ok("a short list does not page", pageOf(pages37.slice(0, 5), 1, 12).pages === 1);
+// A page size of zero is not a page of nothing: fall back to the usual size.
+ok("a page size of zero falls back to the default", pageOf(pages37, 1, 0).items.length === 12);
+
+ok("the haystack is lowercased", recordingHaystack({ title: "LOUD" }) === "loud");
+ok("...and empty for nothing", recordingHaystack(null) === "");
 
 process.exit(fails ? 1 : 0);

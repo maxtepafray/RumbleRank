@@ -951,6 +951,50 @@ footer code { color: var(--ink); }
 
 .recordings { margin-top: 4px; }
 
+.recording-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+/* Roomy enough to read a stream title back, but it gives the filter buttons
+   the row when there is no space for both. */
+.recording-search {
+  flex: 1 1 220px;
+  padding: 9px 12px;
+  font-size: 14px;
+}
+
+.recording-tools .tabs {
+  display: flex;
+  gap: 6px;
+}
+
+.recording-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+/* `display: flex` outranks the browser's own [hidden] rule, so both of these
+   would sit there empty. Bitten by this before with SVG markers. */
+.recording-tools[hidden],
+.recording-pager[hidden] { display: none; }
+
+.recording-pager .text-btn { font-size: 13px; }
+
+.recording-pager .text-btn:disabled {
+  color: var(--muted);
+  opacity: 0.45;
+  cursor: default;
+}
+
 .recording-list {
   list-style: none;
   margin: 12px 0 0;

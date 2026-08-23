@@ -315,6 +315,15 @@ current audience. Opening one shows the timeline the server is writing and keeps
 it updating; it does not re-rank the stream, because the server already knows
 where it sits.
 
+Search narrows the list by title, channel, category or video id, and every word
+typed has to match — so `gaming rant` finds the one stream both apply to.
+**All / Recording / Ended** splits what is still running from what has
+finished. The list pages twelve at a time.
+
+All of that happens in the page, not the server: retention keeps at most sixty
+recordings, they arrive in one `/api/histories` call, and a keystroke that costs
+a round trip is a keystroke that feels slow.
+
 **Rank it now** on that timeline gets the whole page for it — hero, score
 blocks, leaderboard, viewer and like mix, chat activity — because none of that
 is in a recording: the server stores where a stream sits, not the field around
