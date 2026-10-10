@@ -53,6 +53,12 @@ def default_dir() -> Path:
     override = os.environ.get("RUMBLE_RANK_DATA")
     if override:
         return Path(override).expanduser() / "history"
+    if os.name == "nt" and not os.environ.get("XDG_DATA_HOME"):
+        legacy = Path.home() / ".local" / "share" / "rumble-rank" / "history"
+        if legacy.exists():
+            return legacy
+        from rumble_rank.daemon import windows_dir
+        return windows_dir() / "history"
     base = os.environ.get("XDG_DATA_HOME")
     root = Path(base).expanduser() if base else Path.home() / ".local" / "share"
     return root / "rumble-rank" / "history"
@@ -73,8 +79,8 @@ def _safe_key(video_id: object) -> str | None:
     return key if SAFE_KEY.match(key) else None
 
 
-def watching_now(video_id: int | str, opener=None) -> int | None:
-    """Current viewers for a video, or None if the service will not say."""
+def watching_state(video_id: int | str, opener=None) -> dict:
+    """Preserve the service state alongside viewers; audience does not imply live."""
     url = f"{WATCHING_NOW}&video_id={int(video_id)}"
     try:
         if opener is not None:
@@ -84,19 +90,44 @@ def watching_now(video_id: int | str, opener=None) -> int | None:
             with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
                 payload = json.loads(resp.read().decode("utf-8", "replace"))
     except (OSError, urllib.error.HTTPError, ValueError):
-        return None
+        return {}
     data = (payload or {}).get("data") or {}
     count = data.get("num_watching_now", data.get("viewer_count"))
+    point = {}
     try:
-        return int(count)
+        point["v"] = int(count)
     except (TypeError, ValueError):
-        return None
+        pass
+    status = data.get("livestream_status")
+    if status in (0, 1, 2):
+        point["st"] = status
+    if status == 2 and data.get("ls_streamed_on_ts"):
+        point["s"] = data["ls_streamed_on_ts"]
+    return point
+
+
+def watching_now(video_id: int | str, opener=None) -> int | None:
+    return watching_state(video_id, opener).get("v")
+
+
+def point_status(point: dict) -> int | None:
+    if point.get("st") in (0, 1, 2):
+        return point["st"]
+    # Legacy live rank samples carry the actual start timestamp. Ordinary
+    # viewer/chat samples omit status and are not evidence of a transition.
+    if isinstance(point.get("s"), (int, float)) and 0 < point["s"] <= point["t"]:
+        return 2
+    return None
+
+
+def latest_status(points: list[dict]) -> int | None:
+    return next((status for p in reversed(points) if (status := point_status(p)) is not None), None)
 
 
 class HistoryStore:
     #: Which keys a point may carry. Subclasses record other kinds of series.
-    #: st marks a point recorded before the stream started; sc is when it was
-    #: scheduled for.
+    #: st is the observed service state: 0 ended, 1 upcoming, 2 live.
+    #: Missing st is unknown (including legacy samples); sc is scheduled time.
     POINT_FIELDS = ("v", "r", "n", "e", "c", "m", "l", "s", "cp", "st", "sc")
 
     """Per-stream timelines, in memory and mirrored to JSONL on disk.
@@ -232,7 +263,12 @@ class HistoryStore:
     # ----------------------------------------------------------------- read
 
     def series(
-        self, video_id: object, *, since: float | None = None, limit: int | None = None
+        self,
+        video_id: object,
+        *,
+        since: float | None = None,
+        until: float | None = None,
+        limit: int | None = None,
     ) -> list[dict]:
         key = _safe_key(video_id)
         if not key:
@@ -249,6 +285,8 @@ class HistoryStore:
         points.sort(key=lambda p: p.get("t", 0))
         if since:
             points = [p for p in points if p.get("t", 0) >= since]
+        if until:
+            points = [p for p in points if p.get("t", 0) <= until]
         if limit and len(points) > limit:
             points = thin(points, limit)
         return points
@@ -415,6 +453,16 @@ def summarize(points: list[dict]) -> dict:
         if point.get("s"):
             started = point["s"]
             break
+    live_start = None
+    live_end = None
+    for point in points:
+        state = point_status(point)
+        if live_start is None and state == 2:
+            reported = point.get("s")
+            live_start = reported if isinstance(reported, (int, float)) and 0 < reported <= point["t"] else point["t"]
+        elif live_start is not None and state == 0:
+            live_end = point["t"]
+            break
     switches = 0
     previous = None
     for point in points:
@@ -433,6 +481,9 @@ def summarize(points: list[dict]) -> dict:
         "first_at": first,
         "last_at": last,
         "started_at": started,
+        "live_started_at": live_start,
+        "live_ended_at": live_end,
+        "livestream_status": latest_status(points),
         "duration_seconds": round(last - first, 1) if points else None,
         "peak_viewers": max(viewers) if viewers else None,
         "best_rank": min(ranks) if ranks else None,
@@ -445,13 +496,19 @@ def thin(points: list[dict], limit: int) -> list[dict]:
 
     Rank is only measured on a full rank, so those points are rare and carry
     the most information — evenly sampling the whole series would throw them
-    away first. Keep every rank point, then spread the remaining budget over
-    the viewer-only samples, always keeping the first and last.
+    away first. Keep every rank point and observed status transition, then
+    spread the remaining budget over the other samples, always keeping the
+    first and last.
     """
     if limit <= 0 or len(points) <= limit:
         return list(points)
     keep: dict[int, dict] = {}
+    previous_status = None
     for i, point in enumerate(points):
+        state = point_status(point)
+        if state is not None and state != previous_status:
+            keep[i] = point
+            previous_status = state
         if "r" in point:
             keep[i] = point
     keep[0] = points[0]
@@ -529,10 +586,9 @@ class Sampler(threading.Thread):
         return [one] if one else []
 
     def sample_one(self, video_id: str) -> dict | None:
-        viewers = watching_now(video_id, self._opener)
-        point: dict = {"t": self._clock()}
-        if viewers is not None:
-            point["v"] = viewers
+        reading = watching_state(video_id, self._opener)
+        viewers = reading.get("v")
+        point: dict = {"t": self._clock(), **reading}
         stats = None
         if self._chat_stats is not None:
             try:

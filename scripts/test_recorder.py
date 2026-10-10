@@ -141,7 +141,7 @@ ok("...and category names", meta.get("categories") == {"gaming": "Gaming", "sea-
    meta.get("categories"))
 
 # A headless point must be shaped like one the browser would have ingested.
-ok("no stray keys", set(point) <= {"t", "v", "r", "n", "l", "s", "cr", "cp"}, sorted(point))
+ok("no stray keys", set(point) <= {"t", "v", "r", "n", "l", "s", "cr", "cp", "st"}, sorted(point))
 
 # --- stopping when the stream does ---------------------------------------------
 
@@ -459,7 +459,7 @@ pre.status = 2  # it starts
 point = rec11.rank_once()
 # 12 viewers sits behind both streams in the fake field, so #3 of 3.
 ok("once live it ranks normally", point.get("r") == 3 and point.get("n") == 3, point)
-ok("...and is no longer marked waiting", "st" not in point, point)
+ok("...and is explicitly marked live", point.get("st") == 2, point)
 ok("...with the moment it started written down",
    s11.meta(STREAM["video_id"]).get("went_live_at") == NOW, s11.meta(STREAM["video_id"]))
 ok("...and the stream no longer waiting", rec11.tracking.get("waiting") is False, rec11.tracking)

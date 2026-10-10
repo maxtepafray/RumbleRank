@@ -82,6 +82,14 @@ ok("since and until together", S.history_payload(s3, "333", since=NOW + 60, unti
 ok("points=0 means no thinning", S.history_payload(s3, "333", points=0)["count"] == 10)
 ok("an unknown stream is empty, not an error", S.history_payload(s3, "999")["count"] == 0)
 
+# Sample limits must apply within the requested chunk, never to later data.
+chunk_store = store("chunk")
+for i in range(100):
+    chunk_store.record("chunk", {"t": NOW + i * 30, "v": i})
+chunk = S.history_payload(chunk_store, "chunk", since=NOW + 60, until=NOW + 150, points=4)
+ok("earlier chunks retain their sample budget", chunk["count"] == 4, chunk)
+ok("chunk boundaries survive thinning", [p["t"] for p in chunk["points"]] == [NOW + i * 30 for i in range(2, 6)])
+
 # --- the browse list -----------------------------------------------------------
 
 s4 = store("index")
@@ -131,6 +139,13 @@ ok("...and refuses to store under one", s6.record("../evil", {"v": 1}) is None)
 ok("...and its metadata", s6.note("../evil", {"title": "no"}) == {})
 ok("nothing escaped the directory", sorted(p.name for p in (TMP / "safety").iterdir()) == ["777.jsonl"],
    sorted(p.name for p in (TMP / "safety").iterdir()))
+
+upcoming_store = store("upcoming-state")
+upcoming_store.record("888", {"t":NOW, "v":8,"st":1})
+upcoming_store.record("888", {"t":NOW+30,"v":9})
+upcoming = S.history_index(upcoming_store, tracked="888", recording={"888":{"waiting":True}})["streams"][0]
+ok("recording and broadcasting are distinct API facts", upcoming["recording"] and upcoming["waiting"] and upcoming["livestream_status"]==1)
+ok("timeline API preserves upcoming state through unknown samples", S.history_payload(upcoming_store, "888")["livestream_status"]==1)
 
 print()
 print("FAILED" if FAILURES else "all passed")

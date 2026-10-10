@@ -3,12 +3,16 @@
 #
 # Uses the official python.org Windows embeddable distribution, so the result
 # runs on Windows 10/11 x64 with no Python installed, no admin rights, and no
-# compilation. Because nothing is compiled, this cross-builds happily.
+# runtime installation. A small native launcher cross-compiles
+# with MinGW-w64; application code remains Python. The optional legacy
+# NSIS installer is retained for investigation, not recommended distribution.
 #
 #   scripts/build-windows.sh
 #   PYTHON_VERSION=3.12.8 scripts/build-windows.sh
 #
-# Output: dist/RumbleRank-<version>-win64.zip
+# Output: dist/RumbleRank-<build>-win64.zip (optional legacy Setup.exe)
+# Build tools: unzip zip wget mingw-w64 (Debian/Ubuntu package names).
+# Set PORTABLE_ONLY=0 to include legacy NSIS; WINDOWS_CC/WINDOWS_RC/MAKENSIS override tools.
 
 set -euo pipefail
 
@@ -22,6 +26,16 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST="$REPO_ROOT/dist"
 BUILD="$REPO_ROOT/build/windows"
 CACHE="$REPO_ROOT/build/cache"
+WINDOWS_CC="${WINDOWS_CC:-x86_64-w64-mingw32-gcc}"
+WINDOWS_RC="${WINDOWS_RC:-x86_64-w64-mingw32-windres}"
+MAKENSIS="${MAKENSIS:-makensis}"
+PORTABLE_ONLY="${PORTABLE_ONLY:-1}"
+for tool in "$WINDOWS_CC" "$WINDOWS_RC" unzip zip; do
+  command -v "$tool" >/dev/null || { echo "$tool is required to build Windows packages." >&2; exit 1; }
+done
+if [ "$PORTABLE_ONLY" != 1 ]; then
+  command -v "$MAKENSIS" >/dev/null || { echo "NSIS is required (install nsis), or set PORTABLE_ONLY=1." >&2; exit 1; }
+fi
 
 cd "$REPO_ROOT"
 
@@ -86,7 +100,16 @@ find "$STAGE/rumble_rank" -name '__pycache__' -type d -prune -exec rm -rf {} +
 find "$STAGE/rumble_rank" -name '*.py[co]' -delete
 cp LICENSE "$STAGE/LICENSE.txt"
 
-# --- launcher ----------------------------------------------------------------
+# --- native, windowless launcher ----------------------------------------------
+python3 scripts/windows-icon.py "$STAGE/app.ico"
+cp packaging/windows/launcher.manifest "$BUILD/launcher.manifest"
+cp "$STAGE/app.ico" "$BUILD/app.ico"
+"$WINDOWS_RC" -I "$BUILD" "-DRR_FILE_VERSION=${VERSION//./,},0" \
+  packaging/windows/launcher.rc -O coff -o "$BUILD/launcher-res.o"
+"$WINDOWS_CC" -Wall -Wextra -Werror -Os -s -municode -mwindows -static \
+  packaging/windows/launcher.c "$BUILD/launcher-res.o" -o "$STAGE/RumbleRank.exe"
+
+# --- troubleshooting / command-line launcher ---------------------------------
 # CRLF line endings so Notepad and cmd.exe both behave.
 cat > "$STAGE/Rumble Rank.bat" <<'BATEOF'
 @echo off
@@ -106,13 +129,20 @@ cat > "$STAGE/README.txt" <<TXTEOF
 Rumble Rank $VERSION ($BUILD_ID)
 ====================
 
-Double-click "Rumble Rank.bat".
+PORTABLE: Extract the whole ZIP, then double-click RumbleRank.exe.
+MSI: An experimental installer is available separately in development builds.
 
 Your browser opens at http://127.0.0.1:8765 — paste a Rumble livestream URL
-and click "Rank it". Leave the black console window open while you use it;
-closing it stops the app.
+and click "Rank it". There is no console window to keep open. Closing the
+browser keeps recording; choose Quit from the tray icon to stop the app.
+Opening RumbleRank.exe again opens the existing app.
 
-Python is bundled in the python\\ folder. You do not need to install anything.
+Python is bundled. No separate install or administrator rights are needed.
+Startup errors appear in a dialog; logs are in %LOCALAPPDATA%\RumbleRank.
+Quit the app before updating. Extract a new portable ZIP into a new folder.
+Uninstalling the app keeps your recordings and watched channels.
+
+Rumble Rank.bat remains available for troubleshooting from a console.
 
 Command line options:
   "Rumble Rank.bat" --port 9000     use a different port
@@ -133,3 +163,15 @@ echo "==> Zipping"
 echo
 echo "==> $FINAL"
 echo "    $(du -h "$FINAL" | cut -f1)"
+
+(cd "$DIST" && sha256sum "${FINAL##*/}") > "$FINAL.sha256"
+
+# --- legacy per-user installer -------------------------------------------------------
+if [ "$PORTABLE_ONLY" != 1 ]; then
+  SETUP="$DIST/RumbleRank-${SUFFIX}-Setup.exe"
+  echo "==> Building Windows installer"
+  "$MAKENSIS" -V2 "-DSTAGE=$STAGE" "-DOUTPUT=$SETUP" "-DAPP_VERSION=$VERSION" \
+    "$REPO_ROOT/packaging/windows/installer.nsi"
+  echo "==> $SETUP"
+  (cd "$DIST" && sha256sum "${SETUP##*/}" "${FINAL##*/}") > "$DIST/RumbleRank-${SUFFIX}-SHA256SUMS.txt"
+fi

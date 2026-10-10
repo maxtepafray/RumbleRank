@@ -184,6 +184,8 @@ class Recorder(threading.Thread):
                     "title": item.get("title"),
                     "url": item.get("url"),
                     "from_channel": item.get("from_channel"),
+                    "waiting": item.get("waiting"),
+                    "livestream_status": item.get("livestream_status"),
                     "primary": str(item.get("video_id")) == str((stream or {}).get("video_id")),
                 }
                 for item in self.recordings()
@@ -238,6 +240,11 @@ class Recorder(threading.Thread):
         # moment it goes live. It has no rank — it is in no catalog — so this
         # is all there is to record until it starts.
         if waiting:
+            with self._lock:
+                held = self._streams.get(key)
+                if held is not None:
+                    held["waiting"] = True
+                    held["livestream_status"] = catalog.STATUS_WAITING
             point = {
                 "t": self._clock(),
                 "v": live["viewers"],
@@ -250,6 +257,10 @@ class Recorder(threading.Thread):
                 self.last_error = None
             return stored
 
+        with self._lock:
+            held = self._streams.get(key)
+            if held is not None:
+                held["livestream_status"] = catalog.STATUS_LIVE
         if stream.get("waiting"):
             # It just started. Say so on the timeline: the wait is over and
             # everything after this point means something different.
@@ -259,12 +270,14 @@ class Recorder(threading.Thread):
                     held["waiting"] = False
                     held["went_live_at"] = self._clock()
             self.store.note(video_id, {"went_live_at": round(self._clock(), 1)})
+            if self.channels is not None and stream.get("from_channel"):
+                self.channels.seen(stream["from_channel"], video_id, stream.get("title"))
 
         # Stamped at the end of the cycle, not the start: a catalog walk takes
         # the best part of a minute, and a rank belongs to the moment the field
         # was read, not to the moment we set out to read it. It also keeps
         # points arriving in order, since the 30s sampler writes in between.
-        point = {"v": live["viewers"], "s": live.get("streamed_on_ts")}
+        point = {"v": live["viewers"], "s": live.get("streamed_on_ts"), "st": catalog.STATUS_LIVE}
 
         # The stream page says what it is filed under *now*, which is the whole
         # reason category switches are visible at all.
@@ -408,7 +421,7 @@ class Recorder(threading.Thread):
                 video_id = str(stream["video_id"])
                 if video_id in already:
                     continue
-                self.channels.seen(url, video_id, stream.get("title"), channel.get("name"))
+                self.channels.seen(url, video_id, stream.get("title"), channel.get("name"), waiting=stream.get("waiting", False))
                 self.add(
                     {
                         "video_id": stream["video_id"],
@@ -420,6 +433,7 @@ class Recorder(threading.Thread):
                         "from_channel": url,
                         # Recorded before it begins: the wait is worth having.
                         "waiting": stream.get("waiting", False),
+                        "livestream_status": stream.get("livestream_status"),
                         "scheduled_on": stream.get("scheduled_on"),
                     }
                 )

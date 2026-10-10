@@ -223,6 +223,27 @@ live.join(timeout=5)
 ok("the thread samples on a timer", live.samples >= 2, live.samples)
 ok("...and stops when asked", not live.is_alive())
 
+# The frequent sampler must not erase the state from the periodic recorder.
+waiting_store = store("upcoming")
+state = {"num_watching_now": 12, "livestream_status": 1, "ls_streamed_on_ts": NOW + 86400}
+waiting_sampler = H.Sampler(waiting_store, opener=lambda url: {"data": state}, clock=lambda: NOW)
+waiting_sample = waiting_sampler.sample_one("987")
+ok("sampler preserves upcoming status with an audience", waiting_sample.get("st") == 1 and waiting_sample["v"] == 12)
+ok("scheduled start is not stored as actual start", "s" not in waiting_sample)
+state["livestream_status"] = 2
+state["ls_streamed_on_ts"] = NOW - 10
+live_sample = waiting_sampler.sample_one("987")
+ok("sampler explicitly records the transition to live", live_sample.get("st") == 2 and live_sample.get("s") == NOW - 10)
+unknown_sample = {"t": NOW + 30, "v": 20}
+ok("unmarked legacy samples do not override waiting", H.latest_status([waiting_sample, unknown_sample]) == 1)
+transition_points = [{"t":NOW+i*30,"v":i,"st":1 if i<50 else 2} for i in range(100)]
+reduced = H.thin(transition_points, 5)
+ok("thinning preserves the first live observation", any(p["t"] == NOW+1500 and p["st"]==2 for p in reduced))
+
+live_summary = H.summarize([{"t":NOW,"v":4,"st":1}, {"t":NOW+86400,"v":5}, {"t":NOW+86430,"v":10,"st":2}, {"t":NOW+87000,"st":0}])
+ok("live bounds start at confirmed broadcast and stop at confirmed end", live_summary["live_started_at"] == NOW+86430 and live_summary["live_ended_at"] == NOW+87000)
+ok("waiting-only recording has no live start", H.summarize([{"t":NOW,"st":1},{"t":NOW+30,"v":5}])["live_started_at"] is None)
+
 print()
 print("FAILED" if FAILURES else "all passed")
 sys.exit(1 if FAILURES else 0)

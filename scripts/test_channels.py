@@ -138,6 +138,11 @@ ok("a hand-edited entry is kept",
 ok("removing still removes", first.remove("https://rumble.com/c/One") and
    not any(c["url"].endswith("/One") for c in Channels(shared_path).all()))
 
+previous_live = again.all()[0].get("last_live_at")
+again.seen("https://rumble.com/c/asmongold", 2, "Scheduled for tomorrow", waiting=True)
+entry = next(x for x in again.all() if "asmongold" in x["url"].lower())
+ok("upcoming discovery does not set a new live time", entry.get("last_live_at") == previous_live and entry.get("waiting") is True)
+
 print()
 print("FAILED" if FAILURES else "all passed")
 sys.exit(1 if FAILURES else 0)

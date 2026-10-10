@@ -41,7 +41,7 @@
    * second tab, or the overlay on a Rumble page reuses the last scan instead of
    * walking the listing again. Entries carry the timestamp of the scan; callers
    * decide how fresh is fresh enough (CATALOG_TTL_MS for a real rank, any age
-   * up to CACHE_MAX_AGE_MS for a quick viewer-only refresh). */
+   * up to CACHE_MAX_AGE_MS for a quick stream refresh). */
   const memCache = Object.create(null);
   let storeOff = false;
 
@@ -274,7 +274,7 @@
   }
 
   async function fetchText(url) {
-    const res = await fetch(proxiedUrl(url), { credentials: "omit" });
+    const res = await fetch(proxiedUrl(url), { credentials: "omit", cache: "no-store" });
     if (res.status === 404) return { status: 404, url: res.url, text: "" };
     if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
     const finalUrl = res.headers.get("X-Final-Url") || res.url || url;
@@ -282,7 +282,7 @@
   }
 
   async function fetchJson(url) {
-    const res = await fetch(proxiedUrl(url), { credentials: "omit" });
+    const res = await fetch(proxiedUrl(url), { credentials: "omit", cache: "no-store" });
     if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
     return res.json();
   }
@@ -532,7 +532,7 @@
     return parseStreamPage(doc.documentElement.outerHTML, url || location.href);
   }
 
-  async function resolveUrl(raw, pageHtml) {
+  async function resolveUrl(raw, pageHtml, fresh) {
     const text = String(raw || "").trim();
     if (!text) throw new Error("Paste a Rumble livestream URL.");
 
@@ -543,7 +543,7 @@
       const pageUrl = path ? absoluteUrl(path) : text;
       let details;
       try {
-        details = await detailsFromPage(pageUrl, null);
+        details = await detailsFromPage(pageUrl, null, fresh);
       } catch {
         details = {
           url: pageUrl,
@@ -571,13 +571,13 @@
 
     const slug = slugFromUrl(text);
     if (!slug) throw new Error("That does not look like a Rumble video or embed URL.");
-    return detailsFromPage(`${BASE}/${slug}`, pageHtml);
+    return detailsFromPage(`${BASE}/${slug}`, pageHtml, fresh);
   }
 
-  async function detailsFromPage(url, pageHtml) {
-    if (pageHtml) return parseStreamPage(pageHtml, url);
+  async function detailsFromPage(url, pageHtml, fresh) {
+    if (pageHtml && !fresh) return parseStreamPage(pageHtml, url);
     if (
-      onRumble() &&
+      !fresh && onRumble() &&
       slugFromUrl(location.href) &&
       slugFromUrl(location.href) === slugFromUrl(url)
     ) {
@@ -877,14 +877,13 @@
     opts = opts || {};
     const p = opts.onProgress;
     if (opts.quick) {
-      emitProgress(p, { phase: "watching", label: "Refreshing viewers…", percent: 40 });
+      emitProgress(p, { phase: "watching", label: "Refreshing viewers and likes…", percent: 40 });
     } else {
       emitProgress(p, { phase: "stream", label: "Loading stream…", percent: 6 });
     }
-    const details =
-      opts.details && opts.quick
-        ? opts.details
-        : await resolveUrl(url, opts.pageHtml || null);
+    // Stream metrics must be fetched again even when the catalog is reused.
+    // In an overlay, a refresh must also bypass the original page DOM.
+    const details = await resolveUrl(url, opts.pageHtml || null, !!opts.quick || !!opts.refresh);
     const refresh = !!opts.refresh && !opts.quick;
     if (!opts.quick) {
       emitProgress(p, { phase: "global", label: "Loading live catalog…", percent: 12 });
@@ -941,7 +940,7 @@
 
     emitProgress(p, {
       phase: "watching",
-      label: opts.quick ? "Refreshing viewers…" : "Watching now…",
+      label: opts.quick ? "Refreshing viewers and likes…" : "Watching now…",
       percent: 93,
     });
     let watching = null;
@@ -1137,9 +1136,7 @@
   ];
   /* Deliberately far from the fixed metric colours above: a category rank next
    * to Chatters was two shades of the same salmon. */
-  /* What the weather over Rumble is made of. All counts, so they share the left
-   * side; the biggest stream and the median differ by three orders of magnitude,
-   * which is exactly what the per-metric scaling is for. */
+  /* Climate panels separate site totals from per-stream audience statistics. */
   const CLIMATE_METRICS = [
     { key: "n", label: "Live streams", color: "#c6f04d", axis: "left", fill: true },
     { key: "v", label: "Total viewers", color: "#7cc4ff" },
@@ -1178,9 +1175,10 @@
     if (!points.length || !buckets.length) return "";
     const latest = points[points.length - 1];
     const counts = latest.b || [];
+    const peakCount = Math.max(1, ...counts);
     const total = counts.reduce((sum, n) => sum + n, 0) || 1;
     const shares = counts.map((count) => Math.round((1000 * count) / total) / 10);
-    const peak = Math.max(1, ...shares);
+
     const bars = buckets
       .map((bucket, i) => {
         const count = counts[i] || 0;
@@ -1191,11 +1189,11 @@
             : bucket.min === bucket.max
               ? fmt(bucket.min)
               : `${fmt(bucket.min)}–${fmt(bucket.max)}`;
-        const height = Math.max(share ? 6 : 2, Math.round((share / peak) * 108));
+        const height = (count / peakCount) * 108;
         const tip = `${label} watching: ${fmt(count)} streams (${share}%)`;
-        return `<div class="chart-col" title="${escapeHtml(tip)}">
+        return `<div class="chart-col" tabindex="0" aria-label="${escapeHtml(tip)}" data-tip="${escapeHtml(tip)}">
           <span class="chart-pct">${
-            count ? `<span class="chart-n">${fmt(count)}</span><span class="chart-p">${share}%</span>` : ""
+            count ? `<span class="chart-n">${share}%</span>` : ""
           }</span>
           <span class="chart-bar-slot"><span class="chart-bar" style="height:${height}px"></span></span>
           <span class="chart-x">${escapeHtml(label)}</span>
@@ -1369,19 +1367,39 @@
    * carries the categories it was ranked in, so a change between two of them is
    * the switch. Only ranked points carry categories, so the moment is known no
    * more precisely than the ranks either side of it. */
-  /* Where a stream stopped waiting and began. Points recorded before the start
-   * carry st=1; the first one without it is the moment it went live, which is
-   * worth marking because everything after it means something different. */
-  function wentLiveAt(points) {
-    let waited = false;
-    for (const point of points || []) {
-      if (point.st === 1) {
-        waited = true;
-        continue;
-      }
-      if (waited) return point.t;
+  function pointStatus(point) {
+    if ([0, 1, 2].includes(point.st)) return point.st;
+    // Old live rank samples have a start time; unmarked viewer samples do not.
+    if (typeof point.s === "number" && point.s > 0 && point.s <= point.t) return 2;
+    return null;
+  }
+
+  function latestStatus(points) {
+    for (let i = (points || []).length - 1; i >= 0; i--) {
+      const state = pointStatus(points[i]);
+      if (state != null) return state;
     }
     return null;
+  }
+
+  /* Waiting ends only with positive evidence of a live broadcast. This also
+   * corrects old timelines whose viewer samples omitted the waiting flag. */
+  function wentLiveAt(points) {
+    let waited = null;
+    for (const point of points || []) {
+      const state = pointStatus(point);
+      if (state === 1) waited = point.t;
+      if (waited != null && state === 2) {
+        return typeof point.s === "number" && point.s >= waited && point.s <= point.t ? point.s : point.t;
+      }
+    }
+    return null;
+  }
+
+  function recordingBadge(entry) {
+    if (entry.waiting || entry.livestream_status === 1) return "upcoming";
+    if (entry.recording || entry.tracked) return entry.livestream_status === 2 ? "live" : "recording";
+    return entry.live_now != null ? "live" : "";
   }
 
   function categorySwitches(points, categoryLabels) {
@@ -1445,15 +1463,13 @@
     return keep.filter((v, i) => keep.indexOf(v) === i);
   }
 
-  /* How the two scales behave. Rank is logarithmic by default: the climb from
-   * #3 to #2 is a real change and the drift from #310 to #300 is not, and a
-   * linear axis says the opposite. */
+  /* Rank defaults to a fitted linear axis. Logarithmic and #1-anchored
+   * views remain available for comparing a wider range of positions. */
   const HISTORY_SCALE_DEFAULT = {
-    logRank: true,
-    anchorTop: true,
+    logRank: false,
+    anchorTop: false,
     zeroBase: true,
-    /* Off by default: a chat line squashed against the floor is the honest
-     * picture but not always the one you want, so it is asked for. */
+    // Retained for callers of the standalone model; the UI separates units.
     sharedCounts: false,
   };
   // Closest two axis numbers may sit before one gets moved and tethered.
@@ -1464,7 +1480,6 @@
     { key: "logRank", label: "Log rank scale" },
     { key: "anchorTop", label: "Anchor #1 at top" },
     { key: "zeroBase", label: "Counts from zero" },
-    { key: "sharedCounts", label: "Counts on one scale" },
   ];
 
   /* Geometry for the timeline: the scales, the ticks, and the plot box. Shared
@@ -1478,7 +1493,7 @@
   function historyModel(points, enabled, categoryLabels, scales, currentPrimary, registry) {
     const scale = Object.assign({}, HISTORY_SCALE_DEFAULT, scales || {});
     const context = categoryContext(points, categoryLabels, currentPrimary);
-    const W = 720;
+    const W = Math.max(320, Number(scale.width) || 720);
     const H = 240;
     /* Events get a rail of their own above the plot. Inside it, their labels
      * competed with the lines for the same pixels. */
@@ -1489,7 +1504,9 @@
       events.sort((a, b) => a.t - b.t);
     }
     const headH = events.length ? EVENT_RAIL_HEIGHT : 0;
-    const pad = { t: 14 + headH, r: 62, b: 42, l: 62 };
+    const showDates = points.length > 1 &&
+      new Date(points[0].t * 1000).toDateString() !== new Date(points[points.length - 1].t * 1000).toDateString();
+    const pad = { t: 14 + headH, r: 62, b: showDates ? 56 : 42, l: 62 };
     const plotW = W - pad.l - pad.r;
     const plotH = H - pad.t - pad.b;
     const t0 = points.length ? points[0].t : 0;
@@ -1574,6 +1591,9 @@
         const low = Math.min(...group.map((l) => l.low));
         const high = Math.max(...group.map((l) => l.high));
         const built = rankScale(low, high);
+        if (!lines.some((line) => line.side === "left")) {
+          gridTicks = built.ticks.map((tick) => ({ y: built.y(tick), zero: false }));
+        }
         for (const line of group) {
           line.y = built.y;
           line.solo = group.length === 1;
@@ -1770,6 +1790,7 @@
       switches: events,
       events: railEvents,
       headH,
+      showDates,
       axisLabels,
       gridTicks,
       leftMeta: (lines.find((l) => l.side === "left" && l.solo) || {}).meta || null,
@@ -1798,6 +1819,45 @@
    * chart carries the numbers for the metrics drawn against it, in their own
    * colours. The guide and markers are drawn hidden — the hover handler moves
    * them. */
+  function metricSegments(points) {
+    const gaps = points.slice(1).map((p, i) => p.t - points[i].t).filter((d) => d > 0).sort((a, b) => a - b);
+    const cadence = gaps.length ? gaps[Math.floor((gaps.length - 1) / 2)] : 30;
+    const threshold = Math.max(90, cadence * 3);
+    const segments = [];
+    for (const p of points) {
+      const last = segments[segments.length - 1];
+      if (!last || p.t - last[last.length - 1].t > threshold) segments.push([p]);
+      else last.push(p);
+    }
+    return segments;
+  }
+
+  // Each panel has one unit. Ranks can be compared on one shared axis.
+  function historyPanels(points, enabled, labels, primary, registry) {
+    const model = historyModel(points, enabled, labels, null, primary, registry);
+    const panels = [];
+    for (const line of model.lines) {
+      const id = line.meta.invert ? "ranks" : line.meta.key;
+      let panel = panels.find((p) => p.id === id);
+      if (!panel) {
+        panel = { id, title: id === "ranks" ? "Position" : line.meta.label, keys: [] };
+        panels.push(panel);
+      }
+      panel.keys.push(line.meta.key);
+    }
+    return panels;
+  }
+
+  function readingAtOrBefore(points, t) {
+    let lo = 0, hi = points.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (points[mid].t <= t) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo - 1;
+  }
+
   function historySvg(points, startedAt, enabled, categoryLabels, scales, currentPrimary, registry) {
     const m = historyModel(points, enabled, categoryLabels, scales, currentPrimary, registry);
     const { pad, plotH, plotW, W, H } = m;
@@ -1829,16 +1889,16 @@
       })
       .join("");
 
-    /* Four time labels across the axis, on real sample times. Wall clock on
-     * top; how far into the stream underneath, when we know when it started —
-     * "half an hour in" and "6:22 PM" answer different questions. */
-    const steps = 4;
+    // Separate date, clock, and elapsed rows keep multi-day labels readable.
+    const showYear = new Date(m.t0 * 1000).getFullYear() !== new Date(m.t1 * 1000).getFullYear();
+    const steps = m.showDates ? (W < 500 ? 1 : W < 850 ? 2 : 4) : (W < 500 ? 2 : 4);
     const timeAxis = Array.from({ length: steps + 1 }, (_, i) => {
       const t = m.t0 + (m.span * i) / steps;
       const px = m.x(t);
       const anchor = i === 0 ? "start" : i === steps ? "end" : "middle";
       const into = startedAt ? elapsedLabel(t - startedAt) : "";
       return `<line class="hg hg-t" x1="${px.toFixed(1)}" y1="${floor}" x2="${px.toFixed(1)}" y2="${floor + 4}"></line>
+        ${m.showDates ? `<text class="ha ha-date" style="text-anchor:${anchor}" x="${px.toFixed(1)}" y="${H - 30}">${escapeHtml(dateAt(t, showYear))}</text>` : ""}
         <text class="ha" style="text-anchor:${anchor}" x="${px.toFixed(1)}" y="${H - 16}">${clockAt(t)}</text>
         ${into ? `<text class="ha ha-into" style="text-anchor:${anchor}" x="${px.toFixed(1)}" y="${H - 4}">${into} in</text>` : ""}`;
     }).join("");
@@ -1846,32 +1906,23 @@
     const series = m.lines
       .map((line) => {
         if (!line.pts.length) return "";
-        const path = line.pts
-          .map((p) => `${m.x(p.t).toFixed(1)},${line.y(p.value).toFixed(1)}`)
-          .join(" ");
-        const area =
-          line.meta.fill && line.solo && line.side === "left"
-            ? `<polygon class="hv-fill" style="fill:${line.meta.color}" points="${m.x(line.pts[0].t).toFixed(1)},${floor} ${path} ${m.x(line.pts[line.pts.length - 1].t).toFixed(1)},${floor}"></polygon>`
-            : "";
-        /* A metric measured only now and then — rank, and the category ranks —
-         * is dashed, so nobody reads a straight run between two of them as a
-         * measurement that was never taken. Dots go on top only while they are
-         * still countable; past that they merge into a caterpillar. */
-        const sparse = line.pts.length <= points.length * 0.6;
-        const dots =
-          sparse && line.pts.length <= 20
-            ? line.pts
-                .map(
-                  (p) =>
-                    `<circle class="hs-dot" style="fill:${line.meta.color}" cx="${m.x(p.t).toFixed(1)}" cy="${line.y(p.value).toFixed(1)}" r="3"></circle>`
-                )
-                .join("")
-            : "";
+        // Split at gaps relative to this metric's observed cadence. Rank and
+        // viewers have different cadences; thinning may widen both.
+        const segments = metricSegments(line.pts);
+        const pathOf = (pts) => pts.map((p) =>
+          `${m.x(p.t).toFixed(1)},${line.y(p.value).toFixed(1)}`).join(" ");
+        const area = line.meta.fill && line.solo && line.side === "left"
+          ? segments.filter((pts) => pts.length > 1).map((pts) =>
+            `<polygon class="hv-fill" style="fill:${line.meta.color}" points="${m.x(pts[0].t).toFixed(1)},${floor} ${pathOf(pts)} ${m.x(pts[pts.length - 1].t).toFixed(1)},${floor}"></polygon>`).join("")
+          : "";
+        const sparse = line.meta.invert || line.pts.length <= points.length * 0.6;
+        const dots = line.pts.filter((p) =>
+          (sparse && line.pts.length <= 20) || segments.some((seg) => seg.length === 1 && seg[0] === p)
+        ).map((p) => `<circle class="hs-dot" style="fill:${line.meta.color}" cx="${m.x(p.t).toFixed(1)}" cy="${line.y(p.value).toFixed(1)}" r="3"></circle>`).join("");
         const overlay = line.solo ? "" : " hs-overlay";
-        const stroke =
-          line.pts.length > 1
-            ? `<polyline class="hs-line${sparse ? " hs-sparse" : ""}${overlay}" style="stroke:${line.meta.color}" points="${path}"></polyline>`
-            : "";
+        const stroke = segments.filter((pts) => pts.length > 1).map((pts) =>
+          `<polyline class="hs-line${sparse ? " hs-sparse" : ""}${overlay}" style="stroke:${line.meta.color}" points="${pathOf(pts)}"></polyline>`
+        ).join("");
         return area + stroke + dots;
       })
       .join("");
@@ -1915,17 +1966,17 @@
             /* Which axis to read it against — whichever side it is actually on,
              * now that counts can share one too. */
             line.shared || line.solo
-              ? ` (${line.side}${line.meta.invert ? ", #1 at top" : ""})`
+              ? ` (${line.side}${line.meta.invert ? ", better ↑" : ""})`
               : ""
           }</span>`
       )
       .join("");
 
-    return `<svg viewBox="0 0 ${W} ${H}" class="hchart" role="img" aria-label="Stream metrics over time">
+    return `<svg viewBox="0 0 ${W} ${H}" class="hchart" role="img" tabindex="0" aria-label="Metrics over time. Use left and right arrow keys to inspect readings.">
       ${grid}${timeAxis}${switches}${series}${axis}${hover}
     </svg>
     <div class="htip" hidden></div>
-    <p class="hlegend">${legend}${
+    <p class="hlegend">${legend}${m.lines.some((l) => l.meta.invert) ? `<span class="hnote">${(scales || HISTORY_SCALE_DEFAULT).logRank ? "Logarithmic" : "Linear"} rank scale · better ↑</span>` : ""}${
       m.lines.some((l) => !l.solo && !l.shared)
         ? '<span class="hkey hnote">sharing the left — each line keeps its own scale</span>'
         : m.lines.filter((l) => l.side === "left" && l.shared).length > 1
@@ -2109,7 +2160,7 @@
 
   function seriesIsLive(series, now) {
     if (!series || series.tracked === false) return false;
-    return seriesIsFresh(series, now);
+    return (series.livestream_status ?? latestStatus(series.points)) === 2 && seriesIsFresh(series, now);
   }
 
   /* The line under the chart heading. Pure so it can be tested without a DOM,
@@ -2132,7 +2183,9 @@
      * about it first — so the run and what we have of it are different lengths
      * and saying only one of them is misleading. */
     const partial = startedAt && first - startedAt > 120;
-    if (startedAt) {
+    if (options.windowed && !live) {
+      bits.push(`Selected window · ${clockAt(first)} → ${clockAt(last)}`);
+    } else if (startedAt) {
       if (live) {
         bits.push(`live since ${clockAt(startedAt)} · running ${elapsedLabel(now - startedAt)}`);
       } else if (partial) {
@@ -2146,7 +2199,7 @@
       bits.push(`${clockAt(first)} → ${clockAt(last)}`);
     }
     bits.push(
-      partial && !live
+      partial && !live && !options.windowed
         ? `${fmt(points.length)} samples`
         : `${fmt(points.length)} samples over ${spanLabel(last - first)}`
     );
@@ -2176,6 +2229,35 @@
     return bits.join(" · ");
   }
 
+  // Past recordings end at their last stored sample, not at today's clock.
+  // Live streams keep rolling forward as new samples arrive.
+  function historyWindow(minutes, recording, offset = 0) {
+    if (!minutes) return {};
+    const end = Number(recording && recording.last_at);
+    if (recording && !recording.recording && !recording.tracked && Number.isFinite(end) && end > 0) {
+      const first = Number(recording.first_at) || 0;
+      const chunk = Math.max(0, Math.min(historyChunkCount(minutes, recording) - 1, Math.floor(offset)));
+      const until = end - chunk * minutes * 60;
+      return { since: Math.max(first, until - minutes * 60), until };
+    }
+    return { minutes };
+  }
+
+  function historyChunkCount(minutes, recording) {
+    if (!minutes || !recording || !recording.first_at || !recording.last_at) return 1;
+    return Math.max(1, Math.ceil((recording.last_at - recording.first_at) / (minutes * 60)));
+  }
+
+  function liveHistoryBounds(recording) {
+    if (!recording) return null;
+    const start = Number("live_started_at" in recording ? recording.live_started_at : recording.started_at);
+    const last = Number(recording.last_at);
+    if (!(start > 0) || !(last >= start)) return null;
+    const first = Math.max(Number(recording.first_at) || start, start);
+    const end = Math.min(Number(recording.live_ended_at) || last, last);
+    return end >= first ? { first_at: first, last_at: end } : null;
+  }
+
   /** Where to download a recording from. `window` limits it to what is on screen. */
   function historyExportUrl(base, videoId, format, window) {
     const query = [`video_id=${encodeURIComponent(videoId || "")}`, `format=${format || "csv"}`];
@@ -2184,6 +2266,16 @@
     if (limits.since) query.push(`since=${limits.since}`);
     if (limits.until) query.push(`until=${limits.until}`);
     return `${base || ""}/api/history/export?${query.join("&")}`;
+  }
+
+  function dateAt(epoch, withYear = true) {
+    return new Date(epoch * 1000).toLocaleDateString([], {
+      weekday: "short", month: "short", day: "numeric", ...(withYear ? { year: "numeric" } : {}),
+    });
+  }
+
+  function timestampAt(epoch, withSeconds = false) {
+    return `${dateAt(epoch)} · ${clockAt(epoch, withSeconds)}`;
   }
 
   function clockAt(epoch, withSeconds) {
@@ -2221,7 +2313,12 @@
     };
   }
 
-  function viewerHistogramBuckets() {
+  function viewerHistogramBuckets(detailed) {
+    if (!detailed) return [
+      [0, 0, "0"], [1, 5, "1–5"], [6, 10, "6–10"], [11, 25, "11–25"],
+      [26, 100, "26–100"], [101, 500, "101–500"],
+      [501, 2500, "501–2.5k"], [2501, Infinity, "2,501+"],
+    ].map(([min, max, label]) => ({ min, max, label }));
     const buckets = [];
     for (let n = 0; n <= 10; n++) buckets.push({ min: n, max: n, label: String(n) });
     return buckets.concat([
@@ -2276,9 +2373,9 @@
     };
   }
 
-  function viewerHistogram(catalog, value, field) {
+  function viewerHistogram(catalog, value, field, detailed) {
     field = field || "watching_now";
-    const buckets = viewerHistogramBuckets();
+    const buckets = viewerHistogramBuckets(detailed);
     const counts = buckets.map(() => 0);
     const list = catalog || [];
     for (const card of list) {
@@ -2296,6 +2393,68 @@
       percent: total ? Math.round((1000 * counts[i]) / total) / 10 : 0,
       isYou: you != null && you >= b.min && you <= b.max,
     }));
+  }
+
+  function reportStats(report) {
+    if (!report) return [];
+    return [
+      ["Observed peak viewers", fmt(report.peak_viewers)],
+      ["Average viewers", fmt(report.average_viewers)],
+      ["Best observed rank", report.best_rank == null ? "—" : `#${fmt(report.best_rank)}`],
+      ["Net likes gained", report.likes_change == null ? "—" : `${report.likes_change > 0 ? "+" : ""}${fmt(report.likes_change)}`],
+      ["Busiest chat · messages/min", fmt(report.peak_chat_per_minute)],
+      ["Viewer coverage", `${fmt(Math.round((report.viewer_coverage_seconds || 0) / 6) / 10)} min`],
+    ];
+  }
+
+  function reportHtml(report) {
+    if (!report || !report.samples) return '<p>No live observations available for a report yet.</p>';
+    const coverage = report.observed_seconds ? Math.min(100, Math.round(100 * report.viewer_coverage_seconds / report.observed_seconds)) : 0;
+    return `<ul class="stats">${reportStats(report).map(([label, value]) => `<li><span class="label">${escapeHtml(label)}</span><strong class="value">${escapeHtml(value)}</strong></li>`).join("")}</ul>
+      <p class="analytics-note">Whole saved recording · ${fmt(report.samples)} observations · ${coverage}% viewer-time coverage. The average is time-weighted over covered intervals; gaps and waiting periods are excluded. Likes are the net change between saved like counts, not lifetime likes.</p>
+      <p class="analytics-note">${report.peak_viewers_at ? `Viewer peak: ${escapeHtml(dateAt(report.peak_viewers_at))} ${clockAt(report.peak_viewers_at)}. ` : ""}${report.peak_chat_at ? `Busiest chat sample: ${escapeHtml(dateAt(report.peak_chat_at))} ${clockAt(report.peak_chat_at)}.` : ""} ${report.alignment_basis === "first_sample" ? "Live start unknown; observations begin at the first saved sample." : "Based on the saved live portion; a late recording may miss the start."}</p>`;
+  }
+
+  function comparisonModel(series, key) {
+    const lines = series.map((s) => {
+      const origin = s.report && s.report.alignment_at;
+      let state = null;
+      const points = [];
+      const segments = [];
+      let segment = null, previous = null;
+      const gap = (s.report && s.report.max_gap_seconds) || 90;
+      for (const p of s.points || []) {
+        if ([0,1,2].includes(p.st)) state = p.st;
+        else if (Number.isFinite(p.s) && p.s > 0 && p.s <= p.t) state = 2;
+        if (origin == null || p.t < origin || state === 0 || state === 1 || !Number.isFinite(p[key]) || p[key] < 0) {
+          segment = null;
+          continue;
+        }
+        const value = { t: p.t - origin, value: p[key], at: p.t };
+        if (!segment || (previous != null && p.t - previous > gap)) {
+          segment = []; segments.push(segment);
+        }
+        segment.push(value); points.push(value); previous = p.t;
+      }
+      return { name: recordingLabel(s.stream || s), points, segments,
+        basis: s.report && s.report.alignment_basis };
+    });
+    return { lines, maxTime: Math.max(1, ...lines.map(l => l.points.length ? l.points[l.points.length - 1].t : 0)),
+      maxValue: Math.max(1, ...lines.map(l => l.points.reduce((m,p) => Math.max(m,p.value),0))) };
+  }
+
+  function comparisonSvg(model, label, width = 800) {
+    const W = Math.max(300, width), H = 260, L = 62, R = 18, T = 16, B = 42;
+    const x = t => L + t / model.maxTime * (W-L-R);
+    const y = v => H-B - v / model.maxValue * (H-T-B);
+    const ticks = Array.from({length:5}, (_,i) => {
+      const t = model.maxTime * i/4, v = model.maxValue * i/4;
+      return `<line x1="${L}" x2="${W-R}" y1="${y(v)}" y2="${y(v)}" class="compare-grid"/><text x="${L-8}" y="${y(v)+4}" text-anchor="end">${fmt(Math.round(v))}</text><text x="${x(t)}" y="${H-20}" text-anchor="${i===0?'start':i===4?'end':'middle'}">${elapsedLabel(t)}</text>`;
+    }).join("");
+    const paths = model.lines.map((l,i) => l.segments.map(segment => segment.length === 1
+      ? `<circle cx="${x(segment[0].t)}" cy="${y(segment[0].value)}" r="3" class="compare-line compare-${i}"/>`
+      : `<polyline points="${segment.map(p=>`${x(p.t).toFixed(1)},${y(p.value).toFixed(1)}`).join(' ')}" class="compare-line compare-${i}"/>`).join('')).join('');
+    return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${escapeHtml(label)} comparison by elapsed time">${ticks}${paths}<line data-compare-guide x1="${L}" x2="${L}" y1="${T}" y2="${H-B}" stroke="currentColor" stroke-dasharray="3 3" opacity=".5"/><text x="${W/2}" y="${H-2}" text-anchor="middle">Elapsed time</text></svg>`;
   }
 
   function fmt(n) {
@@ -2416,6 +2575,18 @@
               </select>
             </label>
           </div>
+          <details class="recording-comparison" data-rr="comparisonWrap" hidden>
+            <summary>Compare broadcasts</summary>
+            <p>Choose two recordings to compare at the same elapsed time. Live recordings show a snapshot at the time you click Compare.</p>
+            <div class="comparison-controls">
+              <label>First broadcast<select data-rr="compareFirst"></select></label>
+              <label>Second broadcast<select data-rr="compareSecond"></select></label>
+              <label>Metric<select data-rr="compareMetric"><option value="v">Viewers</option><option value="l">Likes</option><option value="m">Chat messages/min</option></select></label>
+              <button type="button" data-rr="compareRun">Compare</button>
+            </div>
+            <p data-rr="compareStatus" role="status"></p>
+            <div data-rr="compareResult"></div>
+          </details>
           <ol class="recording-list" data-rr="recordingList"></ol>
           <div class="recording-pager" data-rr="recordingPager" hidden>
             <button type="button" class="text-btn" data-page="prev">&larr; Newer</button>
@@ -2470,31 +2641,6 @@
           </article>
           <p class="estimate-note" data-rr="estimate" hidden></p>
           <ul class="stats" data-rr="stats"></ul>
-          <section class="chat-live" data-rr="chatWrap" hidden>
-            <div class="chat-head">
-              <h3>Chat activity</h3>
-              <p data-rr="chatNote"></p>
-            </div>
-            <ul class="stats" data-rr="chatStats"></ul>
-          </section>
-          <section class="charts">
-            <div class="charts-head">
-              <h3>Viewer and like mix</h3>
-              <p>Share of live streams at each watching or like count. Your bucket is the bright bar. Like charts are category-only.</p>
-            </div>
-            <div class="chart-stack" data-rr="charts"></div>
-          </section>
-          <div class="board-wrap">
-            <div class="board-head">
-              <div>
-                <h3>Around this stream</h3>
-                <div class="board-tabs" data-rr="tabs"></div>
-              </div>
-              <button type="button" class="text-btn" data-rr="toggleAll">Show full leaderboard</button>
-            </div>
-            <ol class="board" data-rr="board"></ol>
-          </div>
-        </section>
         <section class="history" data-rr="historyWrap" hidden>
           <div class="charts-head">
             <div>
@@ -2503,11 +2649,22 @@
             </div>
             <button type="button" class="text-btn" data-rr="historyRank" hidden>Rank it now</button>
           </div>
+          <details class="recording-report" data-rr="reportWrap" hidden>
+            <summary>Broadcast report</summary>
+            <div data-rr="reportBody"></div>
+            <button type="button" class="text-btn" data-rr="reportDownload">Download report (JSON)</button>
+          </details>
           <div class="history-controls">
             <div class="history-ranges" data-rr="historyRange"></div>
+            <div class="tabs" data-rr="historyPresets" aria-label="Timeline views">
+              <button type="button" class="tab-btn" data-preset="overview">Overview</button>
+              <button type="button" class="tab-btn" data-preset="audience">Audience</button>
+              <button type="button" class="tab-btn" data-preset="rankings">Rankings</button>
+              <button type="button" class="tab-btn" data-preset="chat">Chat</button>
+            </div>
             <div class="history-tools">
               <details class="metric-picker" data-rr="historyMetrics">
-                <summary>Metrics</summary>
+                <summary>Advanced</summary>
                 <div class="metric-list" data-rr="historyMetricList"></div>
               </details>
               <details class="metric-picker" data-rr="historyExport" hidden>
@@ -2520,7 +2677,51 @@
               </details>
             </div>
           </div>
+          <div class="history-navigation" data-rr="historyNavigation" hidden>
+            <label class="auto"><input type="checkbox" data-rr="historyLiveOnly"> Include only live time</label>
+            <p class="hnote" data-rr="historyLiveOnlyNote"></p>
+            <div class="history-chunk-buttons" data-rr="historyChunkButtons">
+              <button type="button" class="ghost" data-rr="historyPrevious">← Earlier</button>
+              <button type="button" class="ghost" data-rr="historyNext">Later →</button>
+              <button type="button" class="text-btn" data-rr="historyLatest">Latest chunk</button>
+            </div>
+            <div class="history-chunk-picker" data-rr="historyChunkPicker">
+              <span data-rr="historyChunkLabel" aria-live="polite"></span>
+              <div class="history-chunk-scroll" data-rr="historyChunkScroll">
+                <div class="history-chunk-scale" data-rr="historyChunkScale">
+                  <input type="range" min="0" step="1" data-rr="historyChunkSlider" aria-label="Select recording time chunk">
+                  <div class="history-chunk-ticks" data-rr="historyChunkTicks"></div>
+                </div>
+              </div>
+            </div>
+          </div>
           <div class="history-chart" data-rr="historyChart"></div>
+        </section>
+          <section class="chat-live" data-rr="chatWrap" hidden>
+            <div class="chat-head">
+              <h3>Chat activity</h3>
+              <p data-rr="chatNote"></p>
+            </div>
+            <ul class="stats" data-rr="chatStats"></ul>
+          </section>
+          <div class="board-wrap">
+            <div class="board-head">
+              <div>
+                <h3>Around this stream</h3>
+                <div class="board-tabs" data-rr="tabs"></div>
+              </div>
+              <button type="button" class="text-btn" data-rr="toggleAll">Show full leaderboard</button>
+            </div>
+            <ol class="board" data-rr="board"></ol>
+          </div>
+          <section class="charts">
+            <div class="charts-head">
+              <h3>Viewer and like mix</h3>
+              <p>Share of live streams at each watching or like count. Your audience band is marked “You”. Hover or focus a band for exact counts.</p>
+            </div>
+            <label class="auto"><input type="checkbox" data-rr="distributionDetail"> More detail</label>
+            <div class="chart-stack" data-rr="charts"></div>
+          </section>
         </section>
         <footer>
           <p>Official Live Stream API is creator-only (<code>/-livestream-api/get-data</code>). Global rank uses <code>/browse/live</code>; category rank uses <code>/category/…</code> live grids.</p>
@@ -2564,7 +2765,11 @@
     let nextAutoAt = null;
     let chatTimer = null;
     let historyTimer = null;
+    let historyRequest = 0;
+    let historyController = null;
     let historyMinutes = 0;
+    let historyChunkOffset = 0;
+    let historyLiveOnly = storageGet("rr-history-live-only", "0") === "1";
     let readingHistory = false;
     let pendingHistory = null;
     let historyMetrics = null;
@@ -2583,6 +2788,23 @@
     let climateMinutes = 360;
     let climateMetrics = null;
     let lastClimate = null;
+
+    $("distributionDetail")?.addEventListener("change", () => {
+      if (lastPayload) renderCharts(lastPayload);
+    });
+    const presets = {
+      overview: ["v", "r", "m"], audience: ["v"],
+      rankings: ["r", "cr:primary", "cr:sub"], chat: ["m"],
+    };
+    $("historyPresets")?.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-preset]");
+      if (!button || !lastHistory) return;
+      const offered = availableMetrics(lastHistory.points, categoryLabels(), categoryContext(lastHistory.points, categoryLabels(), currentPrimarySlug()));
+      const keys = presets[button.dataset.preset].filter((key) => offered.some((m) => m.key === key));
+      if (!keys.length) return;
+      setMetrics(keys);
+      redrawHistory();
+    });
 
     function storageGet(key, fallback) {
       try {
@@ -2982,24 +3204,27 @@
     function chartHtml(title, catalog, value, field, unit) {
       field = field || "watching_now";
       unit = unit || "viewers";
-      const bins = viewerHistogram(catalog || [], value, field);
-      const peak = Math.max(1, ...bins.map((b) => b.percent));
+      const bins = viewerHistogram(catalog || [], value, field, !!$("distributionDetail")?.checked);
+
       const you = bins.find((b) => b.isYou);
+      const peakCount = Math.max(1, ...bins.map((bin) => bin.count));
       const bars = bins
         .map((b) => {
-          const h = Math.max(b.percent ? 6 : 2, Math.round((b.percent / peak) * 108));
+          const h = (b.count / peakCount) * 108;
           const tip = `${b.label} ${unit}: ${b.count} streams (${b.percent}%)`;
-          return `<div class="chart-col${b.isYou ? " you" : ""}" title="${escapeHtml(tip)}">
+          return `<div class="chart-col${b.isYou ? " you" : ""}" tabindex="0" aria-label="${escapeHtml(tip)}${b.isYou ? "; your band" : ""}" data-tip="${escapeHtml(tip)}">
             <span class="chart-pct">${
-              b.count
-                ? `<span class="chart-n">${fmt(b.count)}</span><span class="chart-p">${b.percent}%</span>`
-                : ""
+              b.isYou ? `<span class="chart-n">You</span>` : ""
             }</span>
             <span class="chart-bar-slot"><span class="chart-bar" style="height:${h}px"></span></span>
             <span class="chart-x">${escapeHtml(b.label)}</span>
           </div>`;
         })
         .join("");
+      const lower = (catalog || []).filter((c) => (Number(c[field]) || 0) < value).length;
+      const tied = (catalog || []).filter((c) => (Number(c[field]) || 0) === Number(value)).length;
+      const standing = value != null && catalog.length
+        ? `Ahead of ${fmtShare(100 * lower / catalog.length)} of streams · ${fmt(Math.max(0, tied - 1))} others at the same count.` : "";
       const stand = you
         ? `This stream (${fmt(value)} ${unit}) sits with ${fmt(you.count)} streams (${you.percent}%) at ${you.label} ${unit}.`
         : "This stream is not in the plotted catalog.";
@@ -3009,7 +3234,7 @@
           <span>${fmt((catalog || []).length)} live</span>
         </figcaption>
         <div class="chart-plot" aria-label="${escapeHtml(title)} distribution">${bars}</div>
-        <p class="chart-stand">${escapeHtml(stand)}</p>
+        <p class="chart-stand"><strong>${escapeHtml(standing)}</strong><br>${escapeHtml(stand)}</p>
       </figure>`;
     }
 
@@ -3144,6 +3369,9 @@
     ];
 
     function stopHistoryPolling() {
+      historyRequest++;
+      if (historyController) historyController.abort();
+      historyController = null;
       if (historyTimer) {
         clearTimeout(historyTimer);
         historyTimer = null;
@@ -3153,29 +3381,43 @@
     function startHistoryPolling() {
       stopHistoryPolling();
       if (!historyWrap) return;
+      resetHistoryReading();
+      pollHistory();
+    }
+
+    function resetHistoryReading() {
       readingHistory = false;
       pendingHistory = null;
-      pollHistory();
+      const chart = $("historyChart");
+      if (chart) { chart._reading = false; chart._pending = null; }
     }
 
     async function pollHistory() {
       if (!historyWrap) return;
+      stopHistoryPolling();
+      const request = historyRequest;
+      const controller = new AbortController();
+      historyController = controller;
       let series = null;
       try {
         const id = historyVideoId();
-        /* A day of samples is 2,880 points; give a long window more of them. */
-        const cap = historyMinutes >= 720 ? 1200 : 400;
-        const query = `points=${cap}${historyMinutes ? `&minutes=${historyMinutes}` : ""}${id ? `&video_id=${id}` : ""}`;
-        const res = await fetch(`${localApiBase()}/api/history?${query}`);
+        /* A day of samples is 2,880 points; give long and complete runs more. */
+        const cap = !historyMinutes || historyMinutes >= 720 ? 1200 : 400;
+        const window = selectedHistoryWindow();
+        const query = new URLSearchParams({ points: cap, ...window });
+        if (id) query.set("video_id", id);
+        const res = await fetch(`${localApiBase()}/api/history?${query}`, { signal: controller.signal });
         if (res.ok) series = await res.json();
       } catch {
         series = null;
       }
+      // A different range, stream, or tab now owns the chart. Aborting alone
+      // cannot guard a response whose body had already finished downloading.
+      if (request !== historyRequest) return;
+      historyController = null;
       renderHistory(series);
-      /* A finished recording will not change; re-arming would leak a timer per
-       * selection and ask the server the same question forever. One still
-       * being written to is a different matter. */
-      if (followingTracked() || (historyView && historyView.recording)) {
+      if ((mode === "rank" || mode === "recordings") &&
+          (followingTracked() || (historyView && historyView.recording))) {
         historyTimer = setTimeout(pollHistory, HISTORY_POLL_MS);
       }
     }
@@ -3183,7 +3425,7 @@
     function enabledMetrics() {
       if (historyMetrics) return historyMetrics;
       const saved = storageGet("rr-history-metrics", "");
-      historyMetrics = saved ? saved.split(",").filter(Boolean) : HISTORY_DEFAULT.slice();
+      historyMetrics = saved ? saved.split(",").filter(Boolean) : ["v", "r", "m"];
       return historyMetrics;
     }
 
@@ -3225,6 +3467,14 @@
       }
       picker.hidden = false;
       const on = enabledMetrics();
+      $("historyPresets")?.querySelectorAll("[data-preset]").forEach((button) => {
+        const keys = presets[button.dataset.preset].filter((key) => available.some((m) => m.key === key));
+        button.disabled = !keys.length;
+        const visible = on.filter((key) => available.some((m) => m.key === key));
+        const active = keys.length === visible.length && keys.every((key) => visible.includes(key));
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", String(active));
+      });
       /* Rebuild only when the offered metrics actually change. Otherwise every
        * 30s poll — and every toggle — would replace the checkboxes under a
        * cursor that is in the middle of using them. */
@@ -3289,6 +3539,7 @@
     /* Redraw from the series in hand — a scale or metric change needs no fetch. */
     function redrawHistory() {
       readingHistory = false;
+      if ($("historyChart")) { $("historyChart")._reading = false; $("historyChart")._pending = null; }
       const held = pendingHistory || lastHistory;
       pendingHistory = null;
       if (held) renderHistory(held);
@@ -3382,7 +3633,7 @@
       const chart = $("climateChart");
       const bars = $("climateBars");
       if (!series || !(series.points || []).length) {
-        chart.innerHTML = "";
+        clearPanelCharts(chart);
         bars.innerHTML = "";
         note.textContent = isFull()
           ? "Nothing measured yet — the first reading lands with the next catalog walk."
@@ -3391,7 +3642,7 @@
       }
       renderClimateRanges();
       renderClimateMetrics(series.points);
-      chart.innerHTML = historySvg(
+      renderPanelCharts(chart,
         series.points,
         null,
         enabledClimateMetrics(),
@@ -3504,7 +3755,7 @@
 
     function channelRow(entry) {
       const facts = [];
-      if (entry.recording_now) facts.push("recording now");
+      if (entry.recording_now) facts.push(entry.waiting ? "recording pre-stream" : "recording now");
       else if (entry.watching === false) facts.push("nobody is watching for it");
       else if (entry.last_live_at) facts.push(`last live ${clockAt(entry.last_live_at)}`);
       else facts.push("not seen live yet");
@@ -3513,7 +3764,7 @@
       return `<li class="${entry.recording_now ? "tracked" : ""}">
         <span class="recording">
           <strong>${escapeHtml(name)}${
-            entry.recording_now ? ' <span class="edition">live</span>' : ""
+            entry.recording_now ? ` <span class="edition">${recordingBadge({ ...entry, recording: true })}</span>` : ""
           }</strong>
           <span class="recording-facts">${escapeHtml(facts.join(" · "))}</span>
         </span>
@@ -3560,6 +3811,12 @@
      * recorded earlier. Only Full has a server to ask, so Lite never sees the
      * tabs at all. */
     function setMode(next) {
+      stopHistoryPolling();
+      pendingHistory = null;
+      readingHistory = false;
+      for (const name of ["historyChart", "climateChart"]) {
+        if ($(name)) { $(name)._reading = false; $(name)._pending = null; }
+      }
       mode = ["recordings", "climate", "channels"].indexOf(next) >= 0 ? next : "rank";
       if (modeTabs) {
         modeTabs.querySelectorAll("[data-mode]").forEach((btn) => {
@@ -3567,6 +3824,10 @@
         });
       }
       const ranking_ = mode === "rank";
+      if (historyWrap) {
+        if (ranking_) resultEl.insertBefore(historyWrap, chatWrap);
+        else resultEl.after(historyWrap);
+      }
       if (form) form.hidden = !ranking_;
       if (recordingsWrap) recordingsWrap.hidden = mode !== "recordings";
       if (climateWrap) climateWrap.hidden = mode !== "climate";
@@ -3585,7 +3846,8 @@
       } else if (mode === "recordings") {
         /* The chart stays put if a recording is already open; otherwise there
          * is nothing to draw until one is picked. */
-        if (historyWrap && !historyView) historyWrap.hidden = true;
+        if (historyWrap) historyWrap.hidden = !historyView;
+        if (historyView) pollHistory();
         loadRecordings();
       } else if (mode === "climate") {
         renderClimate(lastClimate);
@@ -3647,6 +3909,108 @@
     /* Filtering and paging happen here, not on the server: retention keeps at
      * most sixty recordings, so the whole list is already in hand and a
      * keystroke should not cost a round trip. */
+    let comparisonRequest = 0;
+    let comparisonResize = null;
+    function syncComparisonOptions(streams) {
+      const wrap = $("comparisonWrap");
+      if (!wrap) return;
+      wrap.hidden = streams.length < 2;
+      for (const [name, fallback] of [["compareFirst",0],["compareSecond",1]]) {
+        const select = $(name), saved = select.value;
+        const signature = JSON.stringify(streams.map(s => [s.video_id,s.title,s.first_at]));
+        if (select.dataset.signature === signature) continue;
+        select.dataset.signature = signature;
+        select.innerHTML = streams.map(s => `<option value="${escapeHtml(s.video_id)}">${escapeHtml(recordingLabel(s))}${s.first_at ? ` · ${escapeHtml(dateAt(s.first_at))} ${clockAt(s.first_at)}` : ""}</option>`).join("");
+        select.value = streams.some(s => String(s.video_id) === saved) ? saved : String((streams[fallback] || {}).video_id || "");
+      }
+    }
+    for (const name of ["compareFirst","compareSecond","compareMetric"]) {
+      if ($(name)) $(name).addEventListener("change", () => {
+        comparisonRequest++;
+        if (comparisonResize) comparisonResize.disconnect();
+        $("compareRun").disabled = false;
+        $("compareResult").innerHTML = "";
+        $("compareStatus").textContent = "Click Compare to load this selection.";
+      });
+    }
+    if ($("compareRun")) $("compareRun").addEventListener("click", async () => {
+      const request = ++comparisonRequest;
+      if (comparisonResize) comparisonResize.disconnect();
+      const ids = [$("compareFirst").value, $("compareSecond").value];
+      const note = $("compareStatus"), result = $("compareResult");
+      result.innerHTML = "";
+      if (!ids[0] || !ids[1] || ids[0] === ids[1]) {
+        note.textContent = "Choose two different recordings."; return;
+      }
+      $("compareRun").disabled = true;
+      note.textContent = "Loading saved recordings…";
+      try {
+        const series = await Promise.all(ids.map(async id => {
+          const response = await fetch(`${localApiBase()}/api/history?video_id=${encodeURIComponent(id)}&points=0`, {cache:"no-store"});
+          if (!response.ok) throw new Error("Could not load a recording. Try again.");
+          return response.json();
+        }));
+        if (request !== comparisonRequest) return;
+        const key = $("compareMetric").value;
+        const label = $("compareMetric").selectedOptions[0].textContent;
+        const model = comparisonModel(series, key);
+        if (!model.lines.some(l => l.points.length)) {
+          note.textContent = "No saved live observations for this metric in either recording."; return;
+        }
+        note.textContent = "Aligned by live start where known. Gaps are left blank; recordings may cover only part of a broadcast.";
+        result.innerHTML = `<ul class="compare-legend">${model.lines.map((l,i)=>`<li class="compare-${i}"><strong>${escapeHtml(l.name)}</strong> · ${l.basis === "live_start" ? "live start" : "first saved sample (live start unknown)"}${!l.points.length ? " · no observations for this metric" : ""}</li>`).join('')}</ul>
+          <div class="comparison-chart">${comparisonSvg(model,label)}</div>
+          <label class="comparison-scrub">Inspect elapsed time<input data-compare-scrub type="range" min="0" max="${Math.ceil(model.maxTime)}" step="1" value="0"></label>
+          <p data-compare-reading aria-live="polite"></p>
+          <div class="comparison-table"><table><caption>Whole saved recording reports</caption><thead><tr><th>Metric</th>${model.lines.map(l=>`<th>${escapeHtml(l.name)}</th>`).join('')}</tr></thead><tbody>${reportStats(series[0].report).map(([name,value],i)=>`<tr><th>${escapeHtml(name)}</th><td>${escapeHtml(value)}</td><td>${escapeHtml((reportStats(series[1].report)[i] || [null,"—"])[1])}</td></tr>`).join('')}</tbody></table></div>`;
+        const slider = result.querySelector('[data-compare-scrub]');
+        const reading = result.querySelector('[data-compare-reading]');
+        function readComparison() {
+          const t = Number(slider.value);
+          slider.setAttribute('aria-valuetext', elapsedLabel(t));
+          const svg = result.querySelector('svg'), guide = result.querySelector('[data-compare-guide]');
+          if (svg && guide) {
+            const width = Number(svg.getAttribute('viewBox').split(' ')[2]);
+            const x = 62 + t/model.maxTime * (width-80);
+            guide.setAttribute('x1',x); guide.setAttribute('x2',x);
+          }
+          reading.textContent = `${elapsedLabel(t)} · ` + model.lines.map(l => {
+            const p = l.points[nearestIndex(l.points,t)];
+            return `${l.name}: ${p && Math.abs(p.t-t) <= 90 ? `${fmt(p.value)} (${elapsedLabel(p.t)})` : "no nearby sample"}`;
+          }).join(' · ');
+        }
+        slider.addEventListener('input',readComparison);
+        const chart = result.querySelector('.comparison-chart');
+        chart.addEventListener('pointermove', event => {
+          const svg = chart.querySelector('svg'), bounds = svg.getBoundingClientRect();
+          const width = Number(svg.getAttribute('viewBox').split(' ')[2]);
+          const x = (event.clientX-bounds.left)/bounds.width*width;
+          slider.value = Math.round(Math.max(0,Math.min(1,(x-62)/(width-80)))*model.maxTime);
+          readComparison();
+        });
+        if (typeof ResizeObserver !== 'undefined') {
+          comparisonResize = new ResizeObserver(entries => {
+            const width = entries[0].contentRect.width;
+            if (width > 0) { chart.innerHTML = comparisonSvg(model,label,width); readComparison(); }
+          });
+          comparisonResize.observe(chart);
+        }
+        readComparison();
+      } catch (error) {
+        if (request === comparisonRequest) note.textContent = error.message || "Comparison could not be loaded.";
+      } finally {
+        if (request === comparisonRequest) $("compareRun").disabled = false;
+      }
+    });
+    if ($("reportDownload")) $("reportDownload").addEventListener("click", () => {
+      if (!lastHistory || !lastHistory.report) return;
+      const content = {video_id:lastHistory.video_id, stream:lastHistory.stream, report:lastHistory.report};
+      const url = URL.createObjectURL(new Blob([JSON.stringify(content,null,2)],{type:"application/json"}));
+      const a = document.createElement('a');
+      a.href = url; a.download = `rumble-report-${lastHistory.video_id}.json`;
+      a.click(); setTimeout(()=>URL.revokeObjectURL(url),1000);
+    });
+
     function renderRecordings() {
       if (!recordingsWrap || !recordings) return;
       const note = $("recordingsNote");
@@ -3668,6 +4032,7 @@
       /* The search box is only in the way when there is nothing to search. */
       if (tools) tools.hidden = streams.length < 2;
       syncChannelOptions(streams);
+      syncComparisonOptions(streams);
 
       const saved = recordings.persisted ? "" : " · not being saved to disk";
       if (!streams.length) {
@@ -3718,15 +4083,18 @@
         } catch {
           live = null;
         }
-        if (!live || !live.is_live) continue;
-        entry.live_now = live.num_watching_now;
+        if (!live) continue;
+        entry.livestream_status = live.livestream_status;
+        entry.waiting = live.livestream_status === 1;
+        entry.live_now = live.is_live ? live.num_watching_now : null;
         const row = list.querySelector(`[data-recording="${entry.video_id}"]`);
         if (!row) continue;
         const badge = row.querySelector(".edition");
-        if (badge) badge.textContent = "live";
-        else row.querySelector("strong").insertAdjacentHTML("beforeend", ' <span class="edition">live</span>');
+        const label = recordingBadge(entry);
+        if (badge) { badge.textContent = label; badge.hidden = !label; }
+        else if (label) row.querySelector("strong").insertAdjacentHTML("beforeend", ` <span class="edition">${label}</span>`);
         const facts = row.querySelector(".recording-facts");
-        if (facts) {
+        if (facts && live.is_live) {
           facts.textContent = `${fmt(live.num_watching_now)} watching now · ${facts.textContent}`;
         }
       }
@@ -3752,7 +4120,7 @@
       return `<li class="${entry.tracked || entry.recording ? "tracked" : ""}">
         <button type="button" class="recording" data-recording="${escapeHtml(entry.video_id)}">
           <strong>${escapeHtml(recordingLabel(entry))}${
-            entry.tracked || entry.recording ? ' <span class="edition">live</span>' : ""
+            recordingBadge(entry) ? ` <span class="edition">${recordingBadge(entry)}</span>` : ""
           }</strong>
           <span class="recording-facts">${escapeHtml(facts.join(" · "))}</span>
         </button>
@@ -3792,6 +4160,9 @@
         (row) => String(row.video_id) === String(videoId)
       );
       if (!entry) return;
+      resetHistoryReading();
+      historyChunkOffset = 0;
+      if (!entry.tracked && mode !== "recordings") setMode("recordings");
 
       /* Already being recorded here: there is nothing to start and nothing to
        * work out — open the timeline it is writing and keep it updating. A
@@ -3852,6 +4223,7 @@
     }
 
     function showTrackedHistory() {
+      historyChunkOffset = 0;
       const wasReading = !!historyView;
       historyView = null;
       if (wasReading) {
@@ -3894,25 +4266,138 @@
       if (csv) csv.href = historyExportUrl(base, id, "csv");
       if (json) json.href = historyExportUrl(base, id, "json");
       if (view) {
-        view.href = historyExportUrl(base, id, "csv", { minutes: historyMinutes || 0 });
-        view.hidden = !historyMinutes;
+        view.href = historyExportUrl(base, id, "csv", selectedHistoryWindow());
+        view.hidden = !historyMinutes && !liveOnlyEnabled();
       }
     }
+
+    function liveOnlyEnabled() {
+      return historyLiveOnly && historyView && !historyView.recording && !!liveHistoryBounds(historyView);
+    }
+
+    function windowRecording() {
+      return liveOnlyEnabled() ? { ...historyView, ...liveHistoryBounds(historyView) } : historyView;
+    }
+
+    function selectedHistoryWindow() {
+      const recording = windowRecording();
+      if (liveOnlyEnabled() && !historyMinutes) return { since: recording.first_at, until: recording.last_at };
+      return historyWindow(historyMinutes, recording, historyChunkOffset);
+    }
+
+    $("historyLiveOnly")?.addEventListener("change", (event) => {
+      historyLiveOnly = event.target.checked;
+      storageSet("rr-history-live-only", historyLiveOnly ? "1" : "0");
+      historyChunkOffset = Math.min(historyChunkOffset, historyChunkCount(historyMinutes, windowRecording()) - 1);
+      loadHistorySelection();
+    });
+    $("historyChunkTicks")?.addEventListener("click", (event) => {
+      const tick = event.target.closest("[data-chunk-offset]");
+      if (tick) selectHistoryChunk(Number(tick.dataset.chunkOffset));
+    });
+
+    function loadHistorySelection() {
+      resetHistoryReading();
+      lastHistory = null;
+      const chart = $("historyChart");
+      // Reserve the current plot height while the request is in flight.
+      chart.style.minHeight = `${chart.offsetHeight}px`;
+      clearPanelCharts(chart);
+      $("historyNote").textContent = "Loading selected time range…";
+      $("historyExport").hidden = true;
+      renderRangeButtons();
+      pollHistory();
+    }
+
+    function renderChunkNavigation() {
+      const host = $("historyNavigation");
+      if (!host) return;
+      const past = historyView && !historyView.recording && !historyView.tracked;
+      host.hidden = !past;
+      if (host.hidden) return;
+      const liveOnly = $("historyLiveOnly");
+      liveOnly.disabled = !liveHistoryBounds(historyView);
+      liveOnly.checked = !!liveOnlyEnabled();
+      $("historyLiveOnlyNote").textContent = liveOnly.disabled ? "Live time is available after a confirmed broadcast start."
+        : liveOnly.checked ? "Upcoming time is excluded. This view’s export uses the same bounds." : "Includes the upcoming period and all recorded samples.";
+      $("historyChunkButtons").hidden = !historyMinutes;
+      $("historyChunkPicker").hidden = !historyMinutes;
+      if (!historyMinutes) return;
+      const count = historyChunkCount(historyMinutes, windowRecording());
+      historyChunkOffset = Math.min(historyChunkOffset, count - 1);
+      const window = selectedHistoryWindow();
+      const dateTime = (t) => new Date(t * 1000).toLocaleString([], {
+        weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+      });
+      const label = `Chunk ${count - historyChunkOffset} of ${count} · ${dateTime(window.since)} – ${dateTime(window.until)}`;
+      $("historyChunkLabel").textContent = label;
+      $("historyPrevious").disabled = historyChunkOffset >= count - 1;
+      $("historyNext").disabled = historyChunkOffset === 0;
+      $("historyLatest").disabled = historyChunkOffset === 0;
+      const slider = $("historyChunkSlider");
+      $("historyChunkScale").style.setProperty("--chunk-half", `${50 / count}%`);
+      slider.max = count - 1;
+      slider.value = count - 1 - historyChunkOffset;
+      slider.disabled = count <= 1;
+      slider.setAttribute("aria-valuetext", label);
+      const ticks = $("historyChunkTicks");
+      const recording = windowRecording();
+      const signature = `${recording.video_id}:${recording.first_at}:${recording.last_at}:${historyMinutes}`;
+      if (ticks.dataset.signature !== signature) {
+        ticks.dataset.signature = signature;
+        $("historyChunkScale").style.minWidth = `${count * 100}px`;
+        ticks.innerHTML = Array.from({ length: count }, (_, i) => {
+          const offset = count - 1 - i;
+          const chunk = historyWindow(historyMinutes, recording, offset);
+          const description = `Chunk ${i + 1}: ${timestampAt(chunk.since)} – ${timestampAt(chunk.until)}`;
+          return `<button type="button" class="history-chunk-tick" data-chunk-offset="${offset}" title="${escapeHtml(description)}" aria-label="${escapeHtml(description)}"><span>${i + 1}</span><span>${escapeHtml(dateAt(chunk.since, false))}</span><span>${clockAt(chunk.since)}</span></button>`;
+        }).join("");
+      }
+      ticks.querySelectorAll("[data-chunk-offset]").forEach((tick) => {
+        const active = Number(tick.dataset.chunkOffset) === historyChunkOffset;
+        tick.classList.toggle("active", active);
+        tick.setAttribute("aria-pressed", String(active));
+      });
+      const selected = `${signature}:${historyChunkOffset}`;
+      if (ticks.dataset.selected !== selected) {
+        ticks.dataset.selected = selected;
+        const viewport = $("historyChunkScroll");
+        const tick = ticks.querySelector(".active");
+        if (tick) viewport.scrollLeft = tick.offsetLeft + tick.offsetWidth / 2 - viewport.clientWidth / 2;
+      }
+    }
+
+    function selectHistoryChunk(offset) {
+      historyChunkOffset = Math.max(0, Math.min(historyChunkCount(historyMinutes, windowRecording()) - 1, offset));
+      loadHistorySelection();
+    }
+    $("historyPrevious")?.addEventListener("click", () => selectHistoryChunk(historyChunkOffset + 1));
+    $("historyNext")?.addEventListener("click", () => selectHistoryChunk(historyChunkOffset - 1));
+    $("historyLatest")?.addEventListener("click", () => selectHistoryChunk(0));
+    $("historyChunkSlider")?.addEventListener("change", (event) => {
+      selectHistoryChunk(historyChunkCount(historyMinutes, windowRecording()) - 1 - Number(event.target.value));
+    });
 
     function renderRangeButtons() {
       const host = $("historyRange");
       if (!host) return;
+      renderChunkNavigation();
+      const past = historyView && !historyView.recording;
       host.innerHTML = HISTORY_RANGES.map(
         (r) =>
-          `<button type="button" class="tab-btn${r.minutes === historyMinutes ? " active" : ""}" data-minutes="${r.minutes}">${r.label}</button>`
+          `<button type="button" class="tab-btn${r.minutes === historyMinutes ? " active" : ""}" aria-pressed="${r.minutes === historyMinutes}" title="${r.minutes ? `${past ? `${r.label} chunks of this recording` : `Last ${r.label}`}` : "Whole recording"}" data-minutes="${r.minutes}">${r.label}</button>`
       ).join("");
       host.querySelectorAll("[data-minutes]").forEach((btn) => {
         btn.addEventListener("click", () => {
+          // Stay near the current historical chunk when changing its duration.
+          const previous = selectedHistoryWindow();
+          const wasEarlier = historyChunkOffset > 0;
           historyMinutes = Number(btn.getAttribute("data-minutes")) || 0;
-          readingHistory = false;
-          pendingHistory = null;
-          renderRangeButtons();
-          pollHistory();
+          historyChunkOffset = wasEarlier && historyMinutes && historyView
+            ? Math.min(historyChunkCount(historyMinutes, windowRecording()) - 1,
+                Math.round((windowRecording().last_at - previous.until) / (historyMinutes * 60)))
+            : 0;
+          loadHistorySelection();
         });
       });
     }
@@ -3926,12 +4411,19 @@
         pendingHistory = series;
         return;
       }
+      const report = series && series.report;
+      if ($("reportWrap")) {
+        $("reportWrap").hidden = !report;
+        $("reportBody").innerHTML = reportHtml(report);
+      }
       const note = $("historyNote");
       const chart = $("historyChart");
+      chart.style.minHeight = "";
+      renderChunkNavigation();
       if (!series) {
         historyWrap.hidden = !lastPayload && !historyView;
         if (!historyWrap.hidden) {
-          chart.innerHTML = "";
+          clearPanelCharts(chart);
           note.textContent = isFull()
             ? "Waiting for the local server to start sampling this stream…"
             : "A timeline is a Full feature — it needs the local app sampling in the background.";
@@ -3941,14 +4433,24 @@
       historyWrap.hidden = false;
       lastHistory = series;
       const points = series.points || [];
-      if (points.length < 2) {
-        chart.innerHTML = "";
-        note.textContent = `Collecting — the timeline fills in every ${Math.round((series.sample_seconds || 30))}s.`;
+      const title = $("historyTitle");
+      const beingRecorded = !!(historyView && historyView.recording);
+      const broadcastStatus = series.livestream_status ?? latestStatus(points);
+      const waiting = broadcastStatus === 1;
+      if (title) title.textContent = waiting ? `Upcoming · ${recordingLabel(historyView || (lastPayload && lastPayload.stream) || {})}` : !historyView ? "Over this stream"
+        : `${beingRecorded ? "Recording now" : "Past recording"} · ${recordingLabel(historyView)}`;
+      renderExportLinks(series);
+      if (!points.length) {
+        clearPanelCharts(chart);
+        note.textContent = historyView && !beingRecorded
+          ? "No samples in this time range. Try a wider range or All."
+          : `Collecting — the timeline fills in every ${Math.round((series.sample_seconds || 30))}s.`;
+        if ($("historyRank")) $("historyRank").hidden = true;
         return;
       }
       const startedAt = historyStart(series);
       renderMetricPicker(points);
-      chart.innerHTML = historySvg(
+      renderPanelCharts(chart,
         points,
         startedAt,
         enabledMetrics(),
@@ -3956,18 +4458,8 @@
         historyScales(),
         currentPrimarySlug()
       );
-      wireHistoryHover(chart, points, startedAt);
-      const beingRecorded = !!(historyView && historyView.recording);
-      const live = (followingTracked() || beingRecorded) && seriesIsFresh(series);
-      const title = $("historyTitle");
-      if (title) {
-        title.textContent = !historyView
-          ? "Over this stream"
-          : beingRecorded
-            ? `Recording now · ${recordingLabel(historyView)}`
-            : `Past recording · ${recordingLabel(historyView)}`;
-      }
-      renderExportLinks(series);
+
+      const live = broadcastStatus === 2 && (followingTracked() || beingRecorded) && seriesIsFresh(series);
       const rankBtn = $("historyRank");
       if (rankBtn) {
         /* Only worth offering for a stream that is still going: ranking asks
@@ -3983,94 +4475,137 @@
       note.textContent = historyCaption(series, {
         categoryLabels: categoryLabels(),
         live,
+        windowed: !!(historyMinutes && historyView),
       });
+      if (liveOnlyEnabled()) note.textContent += " · Live time only";
+      if (historyView && !beingRecorded && historyMinutes && historyChunkOffset === 0) {
+        const range = HISTORY_RANGES.find((r) => r.minutes === historyMinutes);
+        note.textContent += ` · Final ${range ? range.label : `${historyMinutes}m`} of recording`;
+      }
     }
 
-    /* Follow the cursor along the timeline: nearest sample wins, the guide and
-     * markers snap to it, and the card reads out every number that sample
-     * actually carries. Native <title> tooltips were not enough — they only
-     * appear on an exact hit, after a delay, and cannot show the rank and the
-     * viewers together. */
-    function wireHistoryHover(chart, points, startedAt) {
-      const svg = chart.querySelector(".hchart");
-      const tip = chart.querySelector(".htip");
-      if (!svg || !tip || points.length < 2) return;
-      const model = historyModel(
-        points,
-        enabledMetrics(),
-        categoryLabels(),
-        historyScales(),
-        currentPrimarySlug()
-      );
-      const guide = svg.querySelector(".hguide");
-      const marks = [...svg.querySelectorAll(".hmark")];
+    function clearPanelCharts(chart) {
+      if (chart._resize) chart._resize.disconnect();
+      chart._pending = null;
+      chart._reading = false;
+      chart.onpointerleave = null;
+      chart.onfocusout = null;
+      chart.innerHTML = "";
+    }
 
-      /* SVG elements have no `hidden` IDL property — assigning one sets a
-       * useless expando and leaves the attribute (and so `display: none`) in
-       * place. The attribute has to be moved by hand. */
-      const reveal = (el, on) =>
-        on ? el.removeAttribute("hidden") : el.setAttribute("hidden", "");
-
+    /* One renderer and interaction controller for stream and climate panels.
+     * Cursor time is shared; each metric uses its own last known reading. */
+    function renderPanelCharts(chart, points, startedAt, enabled, labels, scales, primary, registry) {
+      if (chart._reading) {
+        chart._pending = () => renderPanelCharts(chart, points, startedAt, enabled, labels, scales, primary, registry);
+        return;
+      }
+      chart._pending = null;
+      if (chart._resize) chart._resize.disconnect();
+      const width = Math.max(320, Math.floor(chart.clientWidth - 26));
+      const panelScales = Object.assign({}, scales, { width });
+      const panels = historyPanels(points, enabled, labels, primary, registry);
+      chart.innerHTML = panels.map((panel) => {
+        const model = historyModel(points, panel.keys, labels, panelScales, primary, registry);
+        const summary = model.lines.map((line) => {
+          const latest = line.pts[line.pts.length - 1];
+          if (!latest) return "";
+          const previous = line.pts[line.pts.length - 2];
+          const delta = previous ? latest.value - previous.value : 0;
+          const change = previous && delta !== 0
+            ? line.meta.invert ? ` · ${Math.abs(delta)} ${Math.abs(delta) === 1 ? "place" : "places"} ${delta < 0 ? "up" : "down"}`
+              : ` · ${delta > 0 ? "+" : "−"}${line.meta.percent ? `${fmt(Math.abs(delta))} percentage points` : formatMetric(line.meta, Math.abs(delta))} since previous reading`
+            : "";
+          const peak = !line.meta.invert ? ` · peak ${formatMetric(line.meta, line.high)} in view` : "";
+          return `${escapeHtml(line.meta.label)} <strong>${escapeHtml(formatMetric(line.meta, latest.value))}</strong>${escapeHtml(change + peak)} <span>· measured ${timestampAt(latest.t, true)}</span>`;
+        }).join("<br>");
+        return `<section class="history-panel"><h4>${escapeHtml(panel.title)}</h4><p class="panel-summary">${summary}</p>${historySvg(points, startedAt, panel.keys, labels, panelScales, primary, registry)}</section>`;
+      }).join("");
+      const entries = [...chart.querySelectorAll(".history-panel")].map((panel, i) => ({
+        panel, svg: panel.querySelector("svg"), tip: panel.querySelector(".htip"),
+        model: historyModel(points, panels[i].keys, labels, panelScales, primary, registry),
+      }));
+      let cursorIndex = points.length - 1;
+      const reveal = (el, on) => on ? el.removeAttribute("hidden") : el.setAttribute("hidden", "");
       function hide() {
-        readingHistory = false;
-        if (pendingHistory) {
+        chart._reading = false;
+        if (!registry) readingHistory = false;
+        for (const entry of entries) {
+          entry.tip.hidden = true;
+          entry.svg.querySelectorAll(".hguide, .hmark").forEach((el) => reveal(el, false));
+        }
+        if (!registry && pendingHistory) {
           const held = pendingHistory;
           pendingHistory = null;
           renderHistory(held);
-          return;
+        } else if (chart._pending) {
+          const pending = chart._pending;
+          chart._pending = null;
+          pending();
         }
-        tip.hidden = true;
-        reveal(guide, false);
-        marks.forEach((mark) => reveal(mark, false));
       }
-
-      function show(event) {
-        readingHistory = true;
-        const box = svg.getBoundingClientRect();
-        if (!box.width) return;
-        /* Client pixels -> viewBox units. The SVG scales to its container, so
-         * the ratio is whatever the browser settled on this frame. */
-        const vx = ((event.clientX - box.left) / box.width) * model.W;
-        const t = model.timeAt(Math.max(model.pad.l, Math.min(model.W - model.pad.r, vx)));
-        const i = nearestIndex(points, t);
-        if (i < 0) return;
-        const point = points[i];
-        const px = model.x(point.t);
-
-        guide.setAttribute("x1", px);
-        guide.setAttribute("x2", px);
-        reveal(guide, true);
-
-        /* Each series is sampled at its own rate, so every marker lands on
-         * that series' nearest reading rather than on one shared sample. */
-        marks.forEach((mark, i) => {
-          const line = model.lines[i];
-          if (!line || !line.pts.length) return reveal(mark, false);
-          const at = nearestIndex(line.pts, point.t);
-          if (at < 0) return reveal(mark, false);
-          mark.setAttribute("cx", model.x(line.pts[at].t));
-          mark.setAttribute("cy", line.y(line.pts[at].value));
-          reveal(mark, true);
+      function show(index) {
+        cursorIndex = Math.max(0, Math.min(points.length - 1, index));
+        chart._reading = true;
+        if (!registry) readingHistory = true;
+        const point = points[cursorIndex];
+        for (const { svg, tip, model } of entries) {
+          const px = model.x(point.t);
+          const guide = svg.querySelector(".hguide");
+          guide.setAttribute("x1", px);
+          guide.setAttribute("x2", px);
+          reveal(guide, true);
+          [...svg.querySelectorAll(".hmark")].forEach((mark, i) => {
+            const line = model.lines[i];
+            const at = readingAtOrBefore(line.pts, point.t);
+            if (at < 0) return reveal(mark, false);
+            mark.setAttribute("cx", model.x(line.pts[at].t));
+            mark.setAttribute("cy", line.y(line.pts[at].value));
+            reveal(mark, true);
+          });
+          tip.innerHTML = historyTipHtml(point, model, startedAt);
+          tip.hidden = false;
+          const box = svg.getBoundingClientRect();
+          const wide = tip.offsetWidth || 150;
+          const left = px / model.W * box.width;
+          tip.style.left = `${Math.max(4, Math.min(box.width - wide - 4, left + wide + 12 > box.width ? left - wide - 12 : left + 12))}px`;
+        }
+      }
+      for (const { svg, model } of entries) {
+        const pointer = (event) => {
+          const box = svg.getBoundingClientRect();
+          if (!box.width) return;
+          const vx = (event.clientX - box.left) / box.width * model.W;
+          show(nearestIndex(points, model.timeAt(Math.max(model.pad.l, Math.min(model.W - model.pad.r, vx)))));
+        };
+        svg.addEventListener("pointermove", pointer);
+        svg.addEventListener("pointerdown", pointer);
+        svg.addEventListener("focus", () => show(cursorIndex));
+        svg.addEventListener("keydown", (event) => {
+          if (event.key === "Escape") { hide(); return; }
+          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+          event.preventDefault();
+          show(event.key === "Home" ? 0 : event.key === "End" ? points.length - 1
+            : cursorIndex + (event.key === "ArrowLeft" ? -1 : 1));
         });
-
-        tip.innerHTML = historyTipHtml(point, model, startedAt);
-        tip.hidden = false;
-        /* Sit beside the guide, and flip to its left rather than lie on top of
-         * the line once there is no room to the right. */
-        const wide = tip.offsetWidth || 150;
-        const left = (px / model.W) * box.width;
-        const flip = left + 12 + wide > box.width;
-        tip.style.left = `${Math.max(4, Math.min(box.width - wide - 4, flip ? left - wide - 12 : left + 12))}px`;
       }
-
-      svg.addEventListener("pointermove", show);
-      svg.addEventListener("pointerdown", show);
-      svg.addEventListener("pointerleave", hide);
+      chart.onpointerleave = hide;
+      chart.onfocusout = (event) => { if (!chart.contains(event.relatedTarget)) hide(); };
+      if (typeof ResizeObserver !== "undefined") {
+        chart._resize = new ResizeObserver(() => {
+          if (Math.abs(Math.max(320, Math.floor(chart.clientWidth - 26)) - width) > 2 && chart.clientWidth) {
+            const redraw = () => renderPanelCharts(chart, points, startedAt, enabled, labels, scales, primary, registry);
+            if (chart._reading) chart._pending = redraw;
+            else redraw();
+          }
+        });
+        chart._resize.observe(chart);
+      }
     }
 
     /* One row per drawn metric — the card and the chart must agree about what
      * is being shown. Metrics are sampled at different rates, so a row falls
-     * back to that series' nearest reading and says when it was taken rather
+     * back to that series' previous reading and says when it was taken rather
      * than going blank on a sample that did not carry it. */
     function historyTipHtml(point, model, startedAt) {
       const rows = [];
@@ -4088,12 +4623,12 @@
           ]);
           continue;
         }
-        const i = nearestIndex(line.pts, point.t);
-        if (i < 0) continue;
+        const i = readingAtOrBefore(line.pts, point.t);
+        if (i < 0) { rows.push([line.meta.label, "Not yet measured"]); continue; }
         const near = line.pts[i];
         rows.push([
           line.meta.label,
-          `${formatMetric(line.meta, near.value)}${near.note ? ` (${near.note})` : ""} (${clockAt(near.t)})`,
+          `${formatMetric(line.meta, near.value)}${near.note ? ` (${near.note})` : ""} (last measured ${timestampAt(near.t, true)})`,
         ]);
       }
       /* Which switch the cursor is sitting after, when there was one. */
@@ -4103,11 +4638,11 @@
         if (event.t <= point.t) current = event;
       }
       if (current && current.added.length) {
-        rows.push(["In category", `${current.added.join(", ")} (since ${clockAt(current.t)})`]);
+        rows.push(["In category", `${current.added.join(", ")} (since ${timestampAt(current.t)})`]);
       }
       const into = startedAt ? elapsedLabel(point.t - startedAt) : "";
       return (
-        `<p class="htip-time">${clockAt(point.t, true)}${into ? `<span>${into} in</span>` : ""}</p>` +
+        `<p class="htip-time">${timestampAt(point.t, true)}${into ? `<span>${into} in</span>` : ""}</p>` +
         rows
           .map(
             ([label, value]) =>
@@ -4228,7 +4763,7 @@
       if (!quick) renderMeta(null);
       setProgress({
         phase: "start",
-        label: quick ? "Refreshing viewers…" : "Starting…",
+        label: quick ? "Refreshing viewers and likes…" : "Starting…",
         percent: 4,
       });
       try {
@@ -4246,7 +4781,6 @@
         const data = await rankUrl(url, {
           pageHtml: samePage && !quick ? document.documentElement.outerHTML : null,
           quick: quick && sameStream,
-          details: quick && sameStream ? lastPayload.stream : null,
           onProgress: setProgress,
         });
         /* Re-ranking the stream already on screen — a Refetch, an auto-refresh,
@@ -4519,6 +5053,7 @@
     mountLanding,
     mountOverlay,
     rankUrl,
+    reportStats, reportHtml, comparisonModel, comparisonSvg,
     listLivestreams,
     listCategoryLivestreams,
     parseLiveCards,
@@ -4534,6 +5069,9 @@
     clearCache,
     edition,
     historySvg,
+    historyPanels,
+    metricSegments,
+    readingAtOrBefore,
     historyModel,
     availableMetrics,
     categoryContext,
@@ -4544,6 +5082,9 @@
     CLIMATE_METRICS,
     historyCaption,
     historyExportUrl,
+    historyWindow,
+    historyChunkCount,
+    liveHistoryBounds,
     primarySlugFromPoints,
     recordingLabel,
     filterRecordings,
@@ -4557,8 +5098,13 @@
     seriesIsLive,
     seriesIsFresh,
     clockAt,
+    dateAt,
+    timestampAt,
     categorySwitches,
     wentLiveAt,
+    pointStatus,
+    latestStatus,
+    recordingBadge,
     logTicks,
     logBound,
     nearestIndex,

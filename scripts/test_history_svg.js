@@ -152,7 +152,7 @@ ok("one per side keeps the full labelled axes", soloBoth.lines.every((l) => l.so
 // A rank that never moved must not read as the best it could possibly be.
 // Anchored, it is simply drawn where #4 belongs on a #1-and-down axis.
 const stuckPoints = [{ t: T, r: 4 }, { t: T + 30, r: 4 }, { t: T + 60, r: 4 }];
-const stuck = historyModel(stuckPoints, ["r"]);
+const stuck = historyModel(stuckPoints, ["r"], null, { anchorTop: true });
 ok("a flat rank is not pinned to the top", stuck.lines[0].y(4) > stuck.pad.t + 1, stuck.lines[0].y(4));
 ok("...and the axis still starts at #1", stuck.axisLabels[0].text === "#1", stuck.axisLabels.map((l) => l.text));
 
@@ -337,10 +337,10 @@ const PRE = [
   { t: T, v: 3, st: 1, sc: T + 600 },
   { t: T + 120, v: 9, st: 1 },
   { t: T + 240, v: 14, st: 1 },
-  { t: T + 360, v: 40, r: 120, n: 800 },
+  { t: T + 360, v: 40, r: 120, n: 800, st: 2 },
   { t: T + 480, v: 66, r: 98, n: 800 },
 ];
-ok("the moment it went live is the first point without a wait marker",
+ok("the moment it went live requires a confirmed live sample",
    wentLiveAt(PRE) === T + 360, wentLiveAt(PRE));
 ok("a stream that never waited has no such moment", wentLiveAt(real) === null);
 ok("one still waiting has not gone live", wentLiveAt(PRE.slice(0, 3)) === null);
@@ -408,7 +408,7 @@ ok("pushed labels stay inside the chart", (() => {
 // --- rank on a log scale -----------------------------------------------------
 
 const climb = [{ t: T, r: 1 }, { t: T + 30, r: 2 }, { t: T + 60, r: 4 }, { t: T + 90, r: 41 }, { t: T + 120, r: 300 }];
-const climbModel = historyModel(climb, ["r"]);
+const climbModel = historyModel(climb, ["r"], null, { logRank: true, anchorTop: true });
 const logged = climbModel.lines[0];
 const depth = (r) => (logged.y(r) - climbModel.pad.t) / climbModel.plotH;
 
@@ -431,7 +431,7 @@ const unanchored = historyModel([{ t: T, r: 40 }, { t: T + 30, r: 44 }], ["r"], 
 ok("unanchored fills the box with the range that happened",
    unanchored.lines[0].y(40) === unanchored.pad.t, unanchored.lines[0].y(40));
 ok("anchored keeps #1 above a stream that never got near it",
-   historyModel([{ t: T, r: 40 }, { t: T + 30, r: 44 }], ["r"]).axisLabels[0].text === "#1");
+   historyModel([{ t: T, r: 40 }, { t: T + 30, r: 44 }], ["r"], null, { anchorTop: true }).axisLabels[0].text === "#1");
 
 ok("log ticks are round numbers", logTicks(1, 500).every((v) => /^[125]0*$/.test(String(v))), logTicks(1, 500));
 ok("log ticks keep both ends", logTicks(1, 47)[0] === 1 && logTicks(1, 47).slice(-1)[0] === 47);
@@ -444,7 +444,7 @@ const twoRanks = historyModel(
     { t: T, r: 2, cr: { gaming: 1, "sea-of-stars": 1 }, cp: "gaming" },
     { t: T + 30, r: 64, cr: { gaming: 8, "sea-of-stars": 4 }, cp: "gaming" },
   ],
-  ["r", "cr:primary"]
+  ["r", "cr:primary"], null, { logRank: true, anchorTop: true }
 );
 const overlay = twoRanks.lines[1];
 const oDepth = (v) => (overlay.y(v) - twoRanks.pad.t) / twoRanks.plotH;
@@ -562,7 +562,7 @@ recorded[0].cp = "gaming";
 recorded[0].cr = { gaming: 6, "sea-of-stars": 2 };
 recorded[399].r = 38;
 
-const asLive = { points: recorded, started_at: RUN_START, last_at: T + 399 * 30, sample_seconds: 30, tracked: true, persisted: true };
+const asLive = { livestream_status: 2, points: recorded, started_at: RUN_START, last_at: T + 399 * 30, sample_seconds: 30, tracked: true, persisted: true };
 const asPast = { ...asLive, tracked: false };
 
 ok("a live stream is still running", historyCaption(asLive, { now: T + 399 * 30 + 20 }).startsWith("live since"));
@@ -577,7 +577,7 @@ ok("no NaN in any caption", !/NaN|Infinity|undefined/.test(
 ok("a caption with no points is empty", historyCaption({ points: [] }, {}) === "");
 
 ok("sampling that stopped means it ended", seriesIsLive(asLive, T + 399 * 30 + 5000) === false);
-ok("...but a fresh sample means it is live", seriesIsLive(asLive, T + 399 * 30 + 20) === true);
+ok("...but fresh confirmed live status means it is live", seriesIsLive(asLive, T + 399 * 30 + 20) === true);
 ok("a recording is never live", seriesIsLive(asPast, T + 399 * 30 + 5) === false);
 /* ...but freshness is a separate question, and the one that matters for a
  * recording the server is writing to right now. */
@@ -776,5 +776,73 @@ ok("a tie keeps the order it came in",
 ok("rank zero is a rank, not a gap",
    ids(sortRecordings([{ video_id: "z" }, { video_id: "top", best_rank: 0 }], "rank")) === "top,z");
 ok("nothing to sort does not throw", sortRecordings(null, "rank").length === 0);
+
+// --- separate units, truthful bars, gaps, and causal cursor readings ----------
+const api = g.RumbleRank;
+const panels = api.historyPanels(real, ["v", "r", "e", "m"]);
+ok("different units never overlay in the panel layout", panels.length === 4 && panels.every((p) => p.keys.length === 1));
+const rankPanels = api.historyPanels(rich, ["r", "cr:primary", "cr:sub"]);
+ok("rank metrics stay together", rankPanels.length === 1 && rankPanels[0].id === "ranks");
+const narrow = historySvg(real, T, ["v"], null, { width: 360 });
+ok("narrow charts reduce time-label density", (narrow.match(/class="hg hg-t"/g) || []).length === 3);
+const broken = [{ t: T, v: 3 }, { t: T + 30, v: 4 }, { t: T + 60, v: 5 }, { t: T + 900, v: 8 }, { t: T + 930, v: 9 }];
+ok("an outage breaks the line and area", (historySvg(broken, T, ["v"]).match(/class="hs-line"/g) || []).length === 2 && (historySvg(broken, T, ["v"]).match(/class="hv-fill"/g) || []).length === 2);
+ok("normal sparse rank cadence stays connected", api.metricSegments([{t:T}, {t:T+300}, {t:T+600}]).length === 1);
+ok("cursor never borrows a future reading", api.readingAtOrBefore([{t:T}, {t:T+300}], T+290) === 0);
+ok("cursor before first measurement has no reading", api.readingAtOrBefore([{t:T+300}], T) === -1);
+ok("cursor at a measurement uses that measurement", api.readingAtOrBefore([{t:T}, {t:T+300}], T+300) === 1);
+const bands = api.viewerHistogram([0, 1, 5, 6, 10, 11, 25, 26, 100, 101, 500, 501, 2500, 2501].map(watching_now => ({watching_now})), 2501);
+ok("eight audience bands preserve all streams at boundaries", bands.length === 8 && bands.reduce((n,b) => n+b.count, 0) === 14 && bands[7].isYou);
+ok("detailed distribution remains available", api.viewerHistogram([], null, null, true).length === 20);
+const zeros = climateBarsHtml({points:[{b:[10000,0,1]}], buckets:[{min:0,max:0},{min:1,max:1},{min:2,max:null}]});
+const heights = [...zeros.matchAll(/height:([\d.]+)px/g)].map(m => Number(m[1]));
+ok("empty bands have zero height and small bands are proportional", heights[1] === 0 && Math.abs(heights[2]/heights[0] - 1/10000) < 1e-9);
+const defaultFit = historyModel([{t:T,r:40},{t:T+30,r:44}], ["r"]);
+ok("default rank axis fits observed linear positions", defaultFit.axisLabels[0].text === "#40" && Math.abs(defaultFit.lines[0].y(42) - (defaultFit.pad.t + defaultFit.plotH/2)) < 1e-9);
+
+const archiveWindow = api.historyWindow(15, { last_at: T });
+ok("past ranges end at the final recorded sample", archiveWindow.since === T - 900 && archiveWindow.until === T && !archiveWindow.minutes);
+ok("live recordings keep rolling ranges", api.historyWindow(15, { last_at: T, recording: true }).minutes === 15);
+ok("tracked streams keep rolling ranges", api.historyWindow(60, null).minutes === 60);
+ok("All never limits a recording", Object.keys(api.historyWindow(0, { last_at: T })).length === 0);
+ok("historical export matches chart bounds", historyExportUrl("", "1", "csv", archiveWindow).includes(`since=${T - 900}&until=${T}`));
+
+const chunkRecording = { first_at: T, last_at: T + 2970 };
+ok("partial first chunks are reachable", api.historyChunkCount(15, chunkRecording) === 4);
+const preceding = api.historyWindow(15, chunkRecording, 1);
+ok("earlier chunks are contiguous", preceding.until === T + 2070 && preceding.since === T + 1170);
+const earliest = api.historyWindow(15, chunkRecording, 999);
+ok("navigation stops at the first stored sample", earliest.since === T && earliest.until === T + 270);
+ok("wide ranges contain just one chunk", api.historyChunkCount(60, chunkRecording) === 1);
+ok("All ignores chunk offsets", Object.keys(api.historyWindow(0, chunkRecording, 3)).length === 0);
+
+ok("a historical chunk is not described as the entire run", historyCaption({started_at:T, points:[{t:T+900,v:3},{t:T+1800,v:4}]}, {live:false, windowed:true}).includes("Selected window") && !historyCaption({started_at:T, points:[{t:T+900,v:3},{t:T+1800,v:4}]}, {live:false, windowed:true}).includes("run"));
+
+// Local calendar boundaries, including a short range across New Year's Eve.
+const dec31 = new Date(2025, 11, 31, 23, 55).getTime() / 1000;
+const midnightPoints = [{t: dec31, v: 2}, {t: dec31 + 600, v: 3}];
+const datedSvg = historySvg(midnightPoints, dec31, ["v"], null, {width:360});
+ok("crossing midnight adds date labels even within fifteen minutes", (datedSvg.match(/class="ha ha-date"/g) || []).length === 2);
+ok("cross-year axes identify both years", datedSvg.includes("2025") && datedSvg.includes("2026"));
+ok("date labels reserve their own row", historyModel(midnightPoints).pad.b > historyModel(real).pad.b);
+const sameDayPoints = [{t: dec31 - 3600, v:2}, {t: dec31 - 1800, v:3}];
+ok("same-day axes stay compact", !historySvg(sameDayPoints).includes("ha-date"));
+ok("full timestamps include the local date and clock", api.timestampAt(dec31, true) === `${api.dateAt(dec31)} · ${api.clockAt(dec31, true)}`);
+
+const scheduledDays = [{t:T,v:3,st:1}, {t:T+30,v:4}, {t:T+86400,v:20}, {t:T+172800,st:1,v:25}];
+ok("unmarked audience samples do not end a multi-day wait", wentLiveAt(scheduledDays) === null);
+ok("actual live status ends the wait", wentLiveAt([...scheduledDays, {t:T+173000,v:30,st:2}]) === T+173000);
+ok("old saved recordings use actual start evidence", wentLiveAt([...scheduledDays, {t:T+173000,v:30,s:T+172900,r:5}]) === T+172900);
+ok("a scheduled future timestamp is not live evidence", wentLiveAt([...scheduledDays, {t:T+173000,s:T+190000}]) === null);
+ok("recording an upcoming broadcast is not live", api.recordingBadge({recording:true,tracked:true,livestream_status:1}) === "upcoming");
+ok("a recording without state is not assumed live", api.recordingBadge({recording:true}) === "recording");
+ok("a confirmed active broadcast is live", api.recordingBadge({recording:true,livestream_status:2}) === "live");
+ok("fresh waiting samples do not make a series live", !seriesIsLive({last_at:T,tracked:true,points:[{t:T,st:1}]}, T));
+
+const liveBounds = api.liveHistoryBounds({first_at:T,last_at:T+3000,live_started_at:T+1800,live_ended_at:T+2700});
+ok("live-only bounds exclude waiting and confirmed ended time", liveBounds.first_at === T+1800 && liveBounds.last_at === T+2700);
+ok("unknown broadcast start cannot enable live-only filtering", api.liveHistoryBounds({first_at:T,last_at:T+3000,waiting:true}) === null);
+ok("legacy actual start times support live-only filtering", api.liveHistoryBounds({first_at:T,last_at:T+3000,started_at:T+1800}).first_at === T+1800);
+ok("live-only ranges never invent samples before recording began", api.liveHistoryBounds({first_at:T,last_at:T+3000,live_started_at:T-3000}).first_at === T);
 
 process.exit(fails ? 1 : 0);

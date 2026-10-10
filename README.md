@@ -34,6 +34,7 @@ page is *allowed* to do without a server behind it.
 | Local JSON API + SSE for OBS | with Full running | ✅ |
 | **Chat activity** — active chatters, engagement | — | ✅ |
 | **Stream timeline** — viewers and rank over time, past recordings, export | — | ✅ |
+| **Broadcast reports and comparisons** — summarize and compare saved runs | — | ✅ |
 | **Headless recording** — keeps going with the browser shut | — | ✅ |
 | **Streaming climate** — how much of Rumble is live, over time | — | ✅ |
 | **Watched channels** — record a channel's streams automatically | — | ✅ |
@@ -63,11 +64,29 @@ Python is bundled. Nothing else to install. Your browser opens at <http://127.0.
 
 ### Windows
 
-Download `RumbleRank-<version>-win64.zip` from [Releases](https://github.com/maxtepafray/RumbleRank/releases),
-unzip it anywhere, and double-click **`Rumble Rank.bat`**.
+For Windows 10/11 (64-bit), download **`RumbleRank-<version>-win64.zip`**
+from [Releases](https://github.com/maxtepafray/RumbleRank/releases), extract the
+whole folder, and double-click **`RumbleRank.exe`**. Keep its files together.
+Python is included; no administrator access or terminal commands are needed.
+Older ZIP releases that lack the EXE use `Rumble Rank.bat` instead.
 
-Python is bundled — nothing to install, no admin rights needed. Leave the console
-window open while you use it; closing it stops the app.
+The app opens in your browser and runs in the system tray. Closing the browser
+keeps recordings running. Choose **Quit** from the tray menu to stop it.
+Opening the app again reopens the running instance. The included
+`Rumble Rank.bat` provides a console for troubleshooting.
+
+Fresh installations store data in `%LOCALAPPDATA%\RumbleRank`; existing data
+from older versions stays in its original location. To update a portable copy,
+quit it and extract the newer ZIP into a new folder. Recordings and watched
+channels live separately from the program files.
+
+**Experimental MSI:** development builds can also provide a `.msi` installer
+with Start menu shortcuts and Windows Settings → Apps uninstall support.
+Quit Rumble Rank before installing, upgrading, repairing, or uninstalling.
+After installation, open **Rumble Rank** from Start; **Stop Rumble Rank** stops
+recording. Uninstall preserves user data. The ZIP remains the recommended
+option while MSI validation continues. The earlier Setup EXE is on hold after
+a Microsoft Defender detection in Windows 11 testing.
 
 <details>
 <summary>Using an already-installed Python instead</summary>
@@ -96,7 +115,9 @@ There are no third-party dependencies — the standard library is all it needs.
 Paste a Rumble watch URL (`https://rumble.com/v….html`) or an embed URL, click **Rank it**.
 
 The first rank takes up to a minute — it walks the entire live catalog. After that,
-results are cached for 90 seconds and **Refetch** is fast. The cache is kept in
+catalog scans are cached for 90 seconds and **Refetch** is fast. Refetch and
+auto-refresh fetch the stream page again for current likes as well as viewers;
+other streams’ counts still come from the cached catalog. The cache is kept in
 `localStorage`, so a reload or a second tab reuses the last scan instead of walking
 the catalog again; stored scans are discarded after 30 minutes.
 
@@ -255,34 +276,59 @@ curl -s "http://127.0.0.1:8765/api/history?minutes=60&points=400"
 point can be read as a wall-clock time *and* as a position in the run. The chart
 labels its time axis both ways, and the tooltip says "6:22:30 PM · 2h 15m in".
 
-**Metrics ▾** picks what the chart draws — watching, global rank, chatters,
-engagement, messages per minute, likes, the broad category's rank (Gaming), and
-**one Subcategory rank line**. Rumble files a genre (*Role Playing Games*) and an
-individual game (*Sea of Stars*) at the same level and streams swap between them
-mid-run, so that line follows whatever the stream is filed under at each moment
-rather than starting a new stub each time. The switch markers say where it
-changed, the legend and tooltip name it, and each genre or game is still offered
-as its own line underneath for anyone who wants one on its own. Only
-metrics the timeline actually carries are offered, and the choice is remembered.
-Metrics of a kind share a side. Ranks read down the right against **one shared
-logarithmic scale anchored at #1**, so they can be compared with each other and
-so the climb from #3 to #2 — a real change — outweighs drift from #310 to #300,
-which a linear axis gets backwards. Counts and rates read down the left, each in
-its own colour and its own scale, because viewers in the thousands and
-engagement near 2% have no common ruler. Numbers that would collide are nudged
-apart and tethered back to the height they describe with a leader line.
+Time-range buttons show the final 15 minutes, hour, or other selected duration
+of a past recording, anchored to its last stored sample. Live recordings use a
+rolling window ending now. For past recordings, **Earlier** and **Later** move
+by the selected duration. The slider selects any chunk (left is oldest), and
+**Latest chunk** returns to the end. Dates and a chunk number identify the
+selected interval; the first chunk may be shorter. Each slider position has a
+clickable tick labeled with its chunk number, weekday/date, and start time. Long
+recordings use a horizontally scrollable tick rail.
 
-Three toggles under **Scales**:
+**Include only live time** excludes the upcoming period using the confirmed
+broadcast start, and excludes time after a confirmed end when available. It
+updates chunk counts, the slider, **All**, and **This view as CSV** together.
+The preference is remembered; the toggle is unavailable when no confirmed start
+is known. Whole-run exports still include every saved sample.
 
-| Toggle | On (default) | Off |
-| --- | --- | --- |
-| Log rank scale | positions compress as they get worse | every place is the same distance |
-| Anchor #1 at top | the axis always runs from #1 | fits the range the stream occupied |
-| Counts from zero | axes start at 0 | fits the range, so a steady stream still shows shape |
-| Counts on one scale | off: each count keeps its own band | on: viewers, chatters, likes and messages share a ruler, so a chat line sits where it really is against the audience |
+**All** shows the whole stored run (or its live portion with the toggle enabled); **This view as
+CSV** uses the same time bounds as the chart.
 
-Hover for exact values — every drawn metric gets a marker and a row in the
-tooltip, and a sparsely-sampled one says when it was last measured.
+The timeline sits directly below the stream summary. **Overview**, **Audience**,
+**Rankings**, and **Chat** select useful views; **Advanced** offers individual
+metrics and scales. Overview shows viewers, global rank, and messages per minute
+when available. Each unit gets its own panel, while global and category ranks
+share one position panel. All panels share time coordinates and a synchronized
+cursor. Their summaries show the latest recorded value, measurement time, change
+since the previous reading, and (for counts and rates) the peak in the selected view.
+
+Ranks default to a fitted linear axis, with better positions higher up. Under
+Advanced, **Log rank scale** compresses wide rank ranges, **Anchor #1 at top**
+keeps the best possible rank visible, and **Counts from zero** controls whether
+count/rate axes start at zero or fit the observed range. Existing saved scale
+preferences are preserved. Each rank panel labels the active scale.
+
+The subcategory rank follows the stream's current genre or game; individual
+category lines remain available in Advanced. Category-switch markers identify
+changes. Viewers and chat are measured more frequently than rank: rank readings
+use dashed connectors and dots when space permits, and unusually long gaps
+(relative to each metric's observed cadence) break the line. This gap detection
+is approximate for heavily thinned or very short histories.
+
+Hover or tap to inspect readings across every panel. Keyboard users can focus a
+chart and use Left/Right, Home/End, and Escape. Sparse metrics show their last
+measurement at or before the cursor, including its time; a future measurement
+is never substituted. Charts adapt their drawing width and time-label density
+to the available space. When a graph crosses a local calendar-day boundary,
+its time axis adds a separate date row (including years across New Year).
+Tooltips and measurement timestamps always include the full local date, so
+readings from different days cannot be confused.
+
+Viewer distributions default to eight labeled audience bands, with **More
+detail** restoring the fine buckets. “You” marks the stream's band. Bar heights
+are proportional to actual counts, including zero-height empty bands; hover or
+focus a band for counts and percentages. The standing summary counts streams
+with strictly fewer viewers (or likes), and reports ties separately.
 
 **Game and category switches** are caught for free: each ranked point records
 the categories it was ranked in, so a change between two of them is a switch.
@@ -378,6 +424,34 @@ sampling is 2,880 points; they are thinned to fit the chart, keeping every ranke
 point, so the shape survives even though the samples are not all drawn. "All" is
 bounded by retention, not by the chart.
 
+### Broadcast reports and comparisons
+
+Open a recording and expand **Broadcast report** for observed peak viewers,
+time-weighted average viewers, best observed rank, net likes gained, and the
+busiest saved chat-rate sample. **Download report (JSON)** saves the summary
+and stream metadata. Reports use the whole retained recording, even when the
+chart is showing a short time chunk; ongoing recordings produce a report so far.
+
+Average viewers uses the earlier sample's value over each covered interval.
+Missing viewer samples, waiting/ended periods, and gaps longer than three sample
+intervals (at least 90 seconds) do not contribute. Coverage is shown explicitly.
+Likes gained requires at least two saved like counts and can be negative. Peaks
+and ranks describe observed samples, so late starts, collection gaps, and
+retention limits can omit part of a broadcast.
+
+In **Recordings → Compare broadcasts**, choose two recordings and compare
+viewers, likes, or chat messages per minute. Each line starts at elapsed time
+from its saved live-start timestamp; when that is unknown, it uses the first
+saved sample and labels the fallback. A recording that began late stays offset
+from zero. Gaps remain visible. Hover over the chart or use the elapsed-time
+slider (including keyboard controls) to inspect nearby samples. The table
+compares whole-recording reports. Click **Compare** again to refresh an ongoing
+recording's snapshot.
+
+The `/api/history` response includes a `report` object calculated before chart
+filtering/thinning. Comparisons request unthinned retained samples with
+`points=0`; they do not trigger a new Rumble catalog scan.
+
 ### Exporting
 
 **Export ▾** on the chart offers the whole run as CSV or JSON, and the range you
@@ -444,6 +518,10 @@ looked like at that moment — and the **Streaming climate** tab charts it:
 curl -s "http://127.0.0.1:8765/api/climate?minutes=1440"
 ```
 
+The climate charts use the same separate panels and synchronized cursor as the
+stream timeline, so streams and viewers have distinct rulers. Select additional
+metrics to inspect audience distribution statistics over time.
+
 How many streams are live, how many people are watching, how many streams have
 any audience at all, and the shape of the field — median, 90th percentile,
 biggest, mean, and the spread across audience sizes. It is a lopsided picture and
@@ -481,6 +559,14 @@ Each channel is asked directly — one small request to its live tab — rather 
 waiting for a stream to turn up in a catalog walk. That is cheaper than walking
 the catalog, and it sees something the catalog cannot: **a stream that has not
 started yet.**
+
+Recording is separate from broadcasting: an upcoming stream is labeled
+**upcoming**, even while its waiting audience is being recorded. Viewer/chat
+samples preserve the observed status; missing status in older recordings is
+unknown, not evidence that the broadcast started. The timeline's start marker
+requires a confirmed live observation (or an actual start timestamp in legacy
+samples). Channel discovery likewise keeps upcoming sightings separate from
+last-live times.
 
 A scheduled stream appears on its channel before it goes live, so recording can
 begin during the pre-stream: how many people are waiting, how that builds, and
@@ -712,12 +798,12 @@ this uses it.
 
 ## Building the releases
 
-Both artifacts build **from Linux** — nothing here is compiled, so the Windows
-package cross-builds without a Windows machine or a CI runner.
+Both packages build **from Linux**. The Windows launcher cross-compiles with
+MinGW-w64; the experimental MSI uses `wixl` from msitools.
 
 ```bash
 scripts/build-appimage.sh    # → dist/Rumble_Rank-<version>-x86_64.AppImage   (~20 MB)
-scripts/build-windows.sh     # → dist/RumbleRank-<version>-win64.zip          (~11 MB)
+scripts/build-windows.sh     # → dist/RumbleRank-<version>-win64.zip
 ```
 
 **AppImage** bundles a manylinux CPython via
@@ -728,14 +814,34 @@ throwaway venv under `build/`. Override the interpreter with
 
 **Windows** uses the official python.org
 [embeddable distribution](https://docs.python.org/3/using/windows.html#the-embeddable-package)
-— a relocatable CPython that needs no installer, no admin rights, and no
-compilation. The download is pinned by SHA256; building against a non-pinned
-`PYTHON_VERSION` skips verification and says so.
+— a relocatable CPython that needs no separate runtime installation. Install
+`mingw-w64`, `zip`, `unzip`, and `wget` on the Linux build machine;
+Python 3 is also required. The download is pinned by SHA256; building against a
+non-pinned `PYTHON_VERSION` skips verification and says so.
 
-Nothing is code-signed, so Windows SmartScreen will show a
-"Windows protected your PC" prompt on first run; users click *More info → Run
-anyway*. A plain `.bat` in a zip avoids the much noisier antivirus false
-positives that unsigned single-file PyInstaller builds attract.
+The default build produces a portable ZIP and its SHA256 checksum file.
+`WINDOWS_CC` and `WINDOWS_RC` can override the compiler paths. Building does
+not publish files to Releases.
+
+To build the experimental MSI from an existing ZIP without modifying it,
+install `wixl` 0.106 or later and `wixl-data`, then run:
+
+```bash
+python3 scripts/build-windows-msi.py dist/RumbleRank-<build>-win64.zip
+```
+
+This creates a neighboring `.msi` and `.msi.sha256`. `WIXL` and `WIXL_EXTDIR`
+can override the compiler and its extension directory. MSI releases need a
+new three-part product version for each upgrade. The `--version` override is
+for upgrade testing; it changes installer metadata, not the bundled app.
+
+The previous NSIS build is retained for investigation only:
+`PORTABLE_ONLY=0 scripts/build-windows.sh` additionally requires `nsis` and
+creates a Setup EXE. It is not the current distribution recommendation.
+
+Windows binaries are currently unsigned. SmartScreen may warn on first run.
+Release validation should include a clean Windows 10/11 account with no Python
+installed, plus upgrade and uninstall checks with existing recordings.
 
 ---
 
@@ -749,12 +855,14 @@ rumble_rank/
   dbus.py           the D-Bus wire protocol, by hand
   tray.py           the tray icon and its menu, on top of dbus.py
   wintray.py        the same icon on Windows, through Shell_NotifyIcon
+  windows_launcher.py  quiet desktop startup and repeat-launch handling
   web/              UI + extension — one copy of every asset
     index.html  app.js  app.css
     manifest.json  background.js     load this folder as the extension
     icons/
 packaging/
   appimage/         AppImage recipe (desktop entry, entrypoint)
+  windows/          native launcher and per-user NSIS installer
   systemd/          user service unit
 scripts/
   build-appimage.sh build-windows.sh

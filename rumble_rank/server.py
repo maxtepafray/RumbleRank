@@ -43,13 +43,14 @@ from urllib.parse import parse_qs, urlparse
 
 from rumble_rank import APP_NAME, __version__, agent
 from rumble_rank._version import version_info
+from rumble_rank.analytics import recording_report
 from rumble_rank.chat import ChatWatcher
 from rumble_rank import catalog
 from rumble_rank.channels import Channels
 from rumble_rank.channels import key as channel_key
 from rumble_rank.climate import ClimateStore
 from rumble_rank.climate import default_dir as climate_dir
-from rumble_rank.history import HistoryStore, Sampler
+from rumble_rank.history import HistoryStore, Sampler, latest_status
 from rumble_rank.recorder import CHANNEL_EVERY, CLIMATE_EVERY, RANK_EVERY, Recorder
 
 DEFAULT_HOST = "127.0.0.1"
@@ -182,6 +183,7 @@ def record_stream(url_or_id: str) -> dict:
     stream = {
         # Recording a stream that has not started is the point of asking early.
         "waiting": waiting,
+        "livestream_status": live.get("livestream_status"),
         "chat_id": page.get("chat_id"),
         "chat_api": page.get("chat_api"),
         "video_id": video_id,
@@ -289,7 +291,8 @@ def _record_snapshot(payload: dict) -> None:
             "m": chat.get("messages_per_minute"),
             # When the stream went live, so a timeline reloaded from disk can
             # still say how far into the run each point is.
-            "s": watching.get("streamed_on_ts"),
+            "s": watching.get("streamed_on_ts") if watching.get("is_live") else None,
+            "st": watching.get("livestream_status"),
             "cr": cats,
             # Which of those is the broad category rather than the game, so a
             # timeline can tell "Gaming" from whatever is being played.
@@ -531,9 +534,7 @@ def history_payload(
     sample_seconds: object = None,
 ) -> dict:
     """One stream's timeline, as /api/history serves it."""
-    series = store.series(video_id, since=since or None, limit=points or None)
-    if until:
-        series = [p for p in series if p.get("t", 0) <= until]
+    series = store.series(video_id, since=since or None, until=until or None, limit=points or None)
     started_at = None
     for point in reversed(series):
         if point.get("s"):
@@ -548,7 +549,9 @@ def history_payload(
         "tracked": bool(tracked) and str(video_id) == str(tracked),
         "stream": store.meta(video_id),
         "started_at": started_at,
+        "report": recording_report(store.series(video_id), sample_seconds or 30),
         "category_switches": category_switches(series),
+        "livestream_status": latest_status(series),
         "points": series,
         "count": len(series),
         "sample_seconds": sample_seconds,
@@ -572,6 +575,13 @@ def history_index(
         key = str(entry.get("video_id"))
         entry["tracked"] = bool(tracked) and key == str(tracked)
         entry["recording"] = key in live
+        state = entry.get("livestream_status")
+        if state is None and key in live:
+            state = live[key].get("livestream_status")
+            if state is None and live[key].get("waiting") is True:
+                state = 1
+        entry["livestream_status"] = state
+        entry["waiting"] = state == 1
         if key in live and live[key].get("from_channel"):
             entry["from_channel"] = live[key]["from_channel"]
         streams.append(entry)
@@ -775,6 +785,15 @@ class Handler(BaseHTTPRequestHandler):
                     if str(item.get("last_video_id")) in being_recorded
                     else None
                 )
+                if item["recording_now"]:
+                    active = next((r for r in live if str(r.get("video_id")) == str(item["recording_now"])), {})
+                    state = (_history.summary(item["recording_now"]) if _history else {}).get("livestream_status")
+                    if state is None:
+                        state = active.get("livestream_status")
+                        if state is None and active.get("waiting"):
+                            state = 1
+                    item["livestream_status"] = state
+                    item["waiting"] = state == 1
             return self._json(
                 200,
                 {
@@ -848,9 +867,7 @@ class Handler(BaseHTTPRequestHandler):
         until = _number(query, "until", 0)
         # An export is not a chart: no thinning unless it is asked for.
         limit = int(_number(query, "points", 0))
-        points = _history.series(video_id, since=since or None, limit=limit or None)
-        if until:
-            points = [p for p in points if p.get("t", 0) <= until]
+        points = _history.series(video_id, since=since or None, until=until or None, limit=limit or None)
         if not points:
             return self._json(404, {"error": "nothing recorded for that stream"})
         meta = _history.meta(video_id)

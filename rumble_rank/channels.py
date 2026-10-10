@@ -159,15 +159,18 @@ class Channels:
             self._refresh()
             return [dict(item) for item in self._items.values()]
 
-    def seen(self, url: object, video_id: object, title: object = None, name: object = None) -> None:
-        """Note that this channel was live, and with what."""
+    def seen(self, url: object, video_id: object, title: object = None, name: object = None, *, waiting: bool = False) -> None:
+        """Note a discovered broadcast without calling a scheduled stream live."""
         item_key = key(url)
         with self._lock:
             self._refresh()
             entry = self._items.get(item_key)
             if not entry:
                 return
-            entry["last_live_at"] = round(time.time(), 1)
+            entry["last_seen_at"] = round(time.time(), 1)
+            entry["waiting"] = waiting
+            if not waiting:
+                entry["last_live_at"] = entry["last_seen_at"]
             entry["last_video_id"] = str(video_id)
             if title:
                 entry["last_title"] = str(title)
